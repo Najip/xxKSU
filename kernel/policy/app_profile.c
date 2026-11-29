@@ -91,6 +91,7 @@ static int escape_to_root(bool is_forced)
 
 	if (test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT)) {
 		pr_warn("TIF_KSU_DISABLE_ESCAPE_WITH_ROOT found, don't escape!\n");
+		ret = -EPERM;
 		goto out_abort_creds;
 	}
 
@@ -134,6 +135,7 @@ static int escape_to_root(bool is_forced)
 	// on older kernels, per-UID process accounting lives in user_struct.
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
 	if (set_cred_ucounts(cred)) {
+		ret = -ENOMEM;
 		goto out_abort_creds;
 	}
 #endif
@@ -183,5 +185,3 @@ void escape_to_root_forced(void)
 	// which we likely already have on contexts where this will be used.
 	escape_to_root(true);
 }
-
-void __init ksu_app_profile_init(void) { }

@@ -31,7 +31,7 @@ static struct page *ksu_fake_status_page __read_mostly;
 #define patch_arm64_branches_trampolined(callsite, symbol_addr, hook)	\
 	arm64_branch_patch_trampolined(callsite, __ksym_size(callsite), symbol_addr, (uintptr_t)hook, true)
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
 __attribute__((used)) struct page *sh_selinux_kernel_status_page(struct selinux_state *state)
 #else
 __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
@@ -46,7 +46,6 @@ __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
 	if (current_uid().val < 10000)
 		goto orig_page;
 
-	assume(!!ksu_fake_status_page);
 	if (unlikely(!ksu_fake_status_page))
 		goto orig_page;
 
@@ -54,7 +53,7 @@ __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
 	return ksu_fake_status_page;
 
 orig_page:
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
 	return selinux_kernel_status_page(&selinux_state);
 #else
 	return selinux_kernel_status_page();
@@ -94,7 +93,7 @@ static char *sh_simple_transaction_get(struct file *file, const char __user *buf
 
 	char *data = simple_transaction_get(file, buf, size);
 	if (IS_ERR(data))
-		return PTR_ERR(data);
+		return data;
 
 	if (ino == SEL_CONTEXT && ksu_should_destroy_context(data, size, true)) {
 		pr_info_ratelimited("selinux_hide: simple_transaction_get: context: destroy: %s \n", data);
@@ -174,7 +173,7 @@ static inline void sh_swap_seqno(struct av_decision *avd)
 	avd->seqno = 1;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
 static void sh_security_compute_av_user(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
 {
 	security_compute_av_user(state, ssid, tsid, tclass, avd);
@@ -190,20 +189,20 @@ static void sh_security_compute_av_user(u32 ssid, u32 tsid, u16 tclass, struct a
 
 static void patch_branches_selinux_transaction_write(void)
 {
-	uintptr_t target_callsite = kallsyms_lookup_retry("selinux_transaction_write");
+	uintptr_t tx_callsite = kallsyms_lookup_retry("selinux_transaction_write");
 	uintptr_t symbol_addr = kallsyms_lookup_retry("simple_transaction_get");
-	if (!symbol_addr || !target_callsite)
+	if (!symbol_addr || !tx_callsite)
 		goto hook_classic;
 
 	uintptr_t trampoline = 0x0;
-	int ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, (uintptr_t)&sh_simple_transaction_get);
+	int ret = arm64_branch_patch_trampolined_reusable(&trampoline, tx_callsite, symbol_addr, (uintptr_t)&sh_simple_transaction_get);
 	pr_info("selinux_hide: hook_site: selinux_transaction_write->simple_transaction_get ret: %d \n", ret);
 	if (ret)
 		goto hook_classic;
 
 #if 0
 	symbol_addr = kallsyms_lookup_retry("simple_transaction_set");
-	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_simple_transaction_set);
+	ret = patch_arm64_branches_trampolined(tx_callsite, symbol_addr, (uintptr_t)&sh_simple_transaction_set);
 	pr_info("selinux_hide: hook_site: selinux_transaction_write->simple_transaction_set ret: %d \n", ret);
 	if (!ret)
 		return;
@@ -234,22 +233,23 @@ static void patch_branches_selinux_transaction_write(void)
 	 * so if second hook fails, we just gc the first one and fallback to fnptr
 	 */
 #else
-	target_callsite = kallsyms_lookup_retry("sel_write_access");
+	uintptr_t access_callsite = kallsyms_lookup_retry("sel_write_access");
 	symbol_addr = kallsyms_lookup_retry("security_compute_av_user");
-	if (!symbol_addr || !target_callsite)
-		goto hook_classic;
+	if (!symbol_addr || !access_callsite)
+		goto unhook_tx;
 
-	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_compute_av_user);
+	ret = patch_arm64_branches_trampolined(access_callsite, symbol_addr, (uintptr_t)&sh_security_compute_av_user);
 	pr_info("selinux_hide: hook_site: sel_write_access->security_compute_av_user ret: %d \n", ret);
 	if (!ret)
 		return;
 #endif
+unhook_tx:
 	symbol_addr = kallsyms_lookup_retry("simple_transaction_get");
 	assume(!!symbol_addr);
 	if (!!trampoline)
-		ret = arm64_b_or_bl_patch(target_callsite, ksu_get_ksym_size(target_callsite, 32 * 4), trampoline, symbol_addr);
+		ret = arm64_b_or_bl_patch(tx_callsite, __ksym_size(tx_callsite), trampoline, symbol_addr);
 	else
-		ret = arm64_b_or_bl_patch(target_callsite, ksu_get_ksym_size(target_callsite, 32 * 4), (uintptr_t)&sh_simple_transaction_get, symbol_addr);
+		ret = arm64_b_or_bl_patch(tx_callsite, __ksym_size(tx_callsite), (uintptr_t)&sh_simple_transaction_get, symbol_addr);
 	pr_info("selinux_hide: unhook_site: selinux_transaction_write->transaction_get ret: %d \n", ret);
 	if (ret) // uh oh, indeterminate state, just warn and limp on
 		pr_info("selinux_hide: unhook_site: selinux_transaction_write->transaction_get unhook failed! indeterminate state!\n");
@@ -274,7 +274,7 @@ static __always_inline int should_ret_einval(const char *scontext, u32 scontext_
 	if (!ksu_should_destroy_context(scontext, scontext_len, true))
 		return 0;
 
-	pr_info_ratelimited("selinux_hide: security_context_to_sid: destroy: %.*s\n", scontext_len, scontext);
+	pr_info_ratelimited("selinux_hide: security_context_to_sid: destroy: %.*s\n", (int)scontext_len, scontext);
 //	replace_after_second_colon(data, size);
 	do_useless_alloc(scontext_len);
 	do_useless_alloc(scontext_len);
@@ -283,7 +283,7 @@ static __always_inline int should_ret_einval(const char *scontext, u32 scontext_
 }
 
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
 static __nocfi int sh_security_context_to_sid_core(struct selinux_state *state, const char *scontext, u32 scontext_len, u32 *sid, u32 def_sid, gfp_t gfp_flags, int force)
 {
 	int fret = should_ret_einval(scontext, scontext_len);
@@ -350,6 +350,7 @@ __overloaded static int sh_security_context_to_sid_legacy(SECURITY_CONTEXT_TO_SI
 
 static inline int patch_branch_context_to_sid_inode_setxattr(void)
 {
+	int ret = -ENOENT;
 	uintptr_t target_callsite = kallsyms_lookup_retry("selinux_inode_setxattr");
 	uintptr_t symbol_addr = kallsyms_lookup_retry("security_context_to_sid_core");
 	if (!symbol_addr || !target_callsite)
@@ -358,7 +359,7 @@ static inline int patch_branch_context_to_sid_inode_setxattr(void)
 	if (!security_context_to_sid_core_fn)
 		security_context_to_sid_core_fn = (void *)symbol_addr;
 
-	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
+	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
 	pr_info("selinux_hide: hook_site: selinux_inode_setxattr->security_context_to_sid_core ret: %d \n", ret);
 	if (!ret)
 		goto success_xattr;
@@ -383,6 +384,7 @@ failure_xattr:
 
 static inline int patch_branch_context_to_sid_procattr(void)
 {
+	int ret = -ENOENT;
 	uintptr_t target_callsite = 0x0;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	if (!target_callsite) 
@@ -397,7 +399,7 @@ static inline int patch_branch_context_to_sid_procattr(void)
 	if (!security_context_to_sid_core_fn)
 		security_context_to_sid_core_fn = (void *)symbol_addr;
 
-	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
+	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
 	pr_info("selinux_hide: hook_site: selinux_setprocattr->security_context_to_sid_core ret: %d \n", ret);
 	if (!ret)
 		goto success_procattr;

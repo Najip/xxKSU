@@ -17,17 +17,15 @@ use std::{
     collections::{BTreeMap, HashMap},
     env::var as env_var,
     fs::{File, Permissions, canonicalize, remove_dir_all, set_permissions},
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
-    str::FromStr,
     time::Instant,
 };
 use std::{
     fs::{copy, rename},
     io::Write,
 };
-use zip_extensions::inflate::zip_extract::zip_extract_file_to_memory;
 
 use crate::defs::{MODULE_DIR, MODULE_UPDATE_DIR, UPDATE_FILE_NAME};
 use crate::module::ModuleType::{Active, All};
@@ -338,8 +336,12 @@ pub fn exec_script_with<T: AsRef<Path>>(
             Ok(())
         })
     };
+    let script_dir = path
+        .as_ref()
+        .parent()
+        .with_context(|| format!("Invalid script path: {}", path.as_ref().display()))?;
     command
-        .current_dir(path.as_ref().parent().unwrap())
+        .current_dir(script_dir)
         .arg("sh")
         .arg(path.as_ref())
         .envs(get_common_script_envs(validated_module_id));
@@ -697,10 +699,19 @@ fn install_module_to_system(zip: &str) -> Result<String> {
 
     // read the module_id from zip, if failed it will return early.
     let mut buffer: Vec<u8> = Vec::new();
-    let entry_path = PathBuf::from_str("module.prop")?;
-    let zip_path = PathBuf::from_str(zip)?;
-    let zip_path = zip_path.canonicalize()?;
-    zip_extract_file_to_memory(&zip_path, &entry_path, &mut buffer)?;
+    let zip_path = Path::new(zip).canonicalize()?;
+    {
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path)?)?;
+        let entry_name = if archive.index_for_name("module.prop").is_some() {
+            "module.prop"
+        } else {
+            "./module.prop"
+        };
+        let entry = archive
+            .by_name(entry_name)
+            .context("module.prop not found in zip")?;
+        entry.take(1024 * 1024).read_to_end(&mut buffer)?;
+    }
 
     let mut module_prop = HashMap::new();
     PropertiesIter::new_with_encoding(Cursor::new(buffer), encoding_rs::UTF_8).read_into(
@@ -925,6 +936,8 @@ pub fn enable_module(id: &str) -> Result<()> {
 }
 
 pub fn disable_module(id: &str) -> Result<()> {
+    validate_module_id(id)?;
+
     let module_path = Path::new(defs::MODULE_DIR).join(id);
     ensure!(module_path.exists(), "Module {id} not found");
 
@@ -1028,8 +1041,21 @@ fn resolve_module_icon_path(
         }
         let candidate = module_path.join(path);
         if candidate.exists() && candidate.is_file() {
-            if let Some(s) = candidate.to_str() {
-                module_prop_map.insert(key.to_owned(), s.to_string());
+            if let (Ok(canon_mod), Ok(canon_cand)) =
+                (std::fs::canonicalize(module_path), std::fs::canonicalize(&candidate))
+            {
+                if canon_cand.starts_with(&canon_mod) {
+                    if let Some(s) = canon_cand.to_str() {
+                        module_prop_map.insert(key.to_owned(), s.to_string());
+                    }
+                } else {
+                    log::warn!(
+                        "Rejected {} symlink escaping module dir {}: {}",
+                        key,
+                        module_prop_map.get("id").map_or("", String::as_str),
+                        icon_value
+                    );
+                }
             }
         } else {
             log::debug!(

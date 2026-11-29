@@ -132,7 +132,16 @@ public final class SuFilePathHandler implements WebViewAssetLoader.PathHandler {
         SuFile suFile = new SuFile(file.getAbsolutePath());
         suFile.setShell(shell);
         InputStream fis = SuFileInputStream.open(suFile);
-        return handleSvgzStream(file.getPath(), fis);
+        try {
+            return handleSvgzStream(file.getPath(), fis);
+        } catch (IOException e) {
+            try {
+                fis.close();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
     }
 
     /**

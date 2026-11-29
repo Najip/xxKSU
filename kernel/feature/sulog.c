@@ -10,6 +10,9 @@ static int sulog_feature_set(u64 value)
 {
 	bool enable = value != 0;
 
+	if (enable == ksu_sulog_enabled)
+		return 0;
+
 	ksu_sulog_enabled = enable;
 	if (ksu_sulog_enabled)
 		ksu_sulog_branch_enable();

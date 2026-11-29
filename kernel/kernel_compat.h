@@ -131,7 +131,7 @@ __weak long strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr,
 	if (ret >= count) {
 		ret = count;
 		dst[ret - 1] = '\0';
-	} else if (ret > 0) {
+	} else if (ret >= 0) {
 		ret++;
 	}
 
@@ -146,11 +146,18 @@ static __always_inline long ksu_copy_from_user_nofault(void *dst, const void __u
 	mm_segment_t old_fs = get_fs();
 	set_fs(USER_DS);
 
-	/**
-	 * normally theres an access_ok check here
-	 * but for what we use it, it will always be true. 
-	 * we skip it.
-	 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
+	if (unlikely(!access_ok(VERIFY_READ, src, size))) {
+		set_fs(old_fs);
+		return -EFAULT;
+	}
+#else
+	if (unlikely(!access_ok(src, size))) {
+		set_fs(old_fs);
+		return -EFAULT;
+	}
+#endif
+
 	pagefault_disable();
 	long ret = __copy_from_user_inatomic(dst, src, size);
 	pagefault_enable();
@@ -174,25 +181,6 @@ static __always_inline long copy_from_user_retry(void *to, const void __user *fr
 	return copy_from_user(to, from, count);
 }
 #define copy_from_user copy_from_user_retry
-
-/**
- * memmove_user(): memmove user memory through a temp buffer
- * return: 0 on success
- */
-static __always_inline long memmove_user(void __user *dst, const void __user *src, size_t count)
-{
-	char *buf __offstack_flags(count, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	if (!!copy_from_user(buf, src, count))
-		return -EFAULT;
-
-	if (!!copy_to_user(dst, buf, count))
-		return -EFAULT;
-
-	return 0;
-}
 
 #ifdef TIF_SECCOMP
 #define ksu_is_seccomp_enabled() test_thread_flag(TIF_SECCOMP)
@@ -271,8 +259,8 @@ __weak int path_mount(const char *dev_name, struct path *path, const char *type_
 		return -ENOMEM;
 
 	char *realpath = d_path(path, buf, PATH_MAX);
-	if (IS_ERR(realpath) || realpath == buf)
-		return -ENOENT;
+	if (IS_ERR(realpath))
+		return PTR_ERR(realpath);
 
 	mm_segment_t old_fs = get_fs();
 	set_fs(KERNEL_DS);
@@ -489,7 +477,27 @@ __weak char *bin2hex(char *dst, const void *src, size_t count)
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION (4, 15, 0)
-__weak void groups_sort(struct group_info *group_info) { } // no-op
+__weak void groups_sort(struct group_info *group_info)
+{
+	int i, j;
+
+	if (!group_info || group_info->ngroups <= 1)
+		return;
+
+	for (i = 1; i < group_info->ngroups; i++) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
+		kgid_t key = group_info->gid[i];
+		for (j = i - 1; j >= 0 && gid_gt(group_info->gid[j], key); j--)
+			group_info->gid[j + 1] = group_info->gid[j];
+		group_info->gid[j + 1] = key;
+#else
+		kgid_t key = GROUP_AT(group_info, i);
+		for (j = i - 1; j >= 0 && gid_gt(GROUP_AT(group_info, j), key); j--)
+			GROUP_AT(group_info, j + 1) = GROUP_AT(group_info, j);
+		GROUP_AT(group_info, j + 1) = key;
+#endif
+	}
+}
 #endif
 
 #ifndef U16_MAX
@@ -612,7 +620,6 @@ static void ksu_grab_init_session_keyring()
 {
 	extern int install_session_keyring_to_cred(struct cred *, struct key *);
 	extern bool is_init(const struct cred* cred);
-	extern struct cred* ksu_cred;
 	static struct key *init_session_keyring = nullptr;
 
 	if (init_session_keyring)
@@ -629,10 +636,13 @@ static void ksu_grab_init_session_keyring()
 	if (IS_ERR(key_ref))
 		return;
 
-	init_session_keyring = key_ref_to_ptr(key_ref);
-
-	pr_info("init_session_keyring: 0x%lx \n", (uintptr_t)init_session_keyring);
-	install_session_keyring_to_cred(ksu_cred, init_session_keyring);
+	struct key *keyring = key_ref_to_ptr(key_ref);
+	int ret = install_session_keyring_to_cred(ksu_cred, keyring);
+	key_ref_put(key_ref);
+	if (!ret) {
+		init_session_keyring = keyring;
+		pr_info("init_session_keyring: 0x%lx\n", (uintptr_t)init_session_keyring);
+	}
 }
 #else
 #define ksu_grab_init_session_keyring() do { } while (0)

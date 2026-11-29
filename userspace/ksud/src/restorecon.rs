@@ -30,7 +30,7 @@ pub fn lgetfilecon<P: AsRef<Path>>(path: P) -> Result<String> {
         )
     })?;
     let con = String::from_utf8_lossy(&con);
-    Ok(con.to_string())
+    Ok(con.trim_end_matches('\0').to_string())
 }
 
 pub fn setsyscon<P: AsRef<Path>>(path: P) -> Result<()> {

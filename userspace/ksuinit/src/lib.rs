@@ -357,16 +357,17 @@ fn bind_symbol(
 /// match in kallsyms order wins.
 pub fn resolve_kallsyms(names: &[&str]) -> Result<Vec<Option<u64>>> {
     let mut addrs = vec![None; names.len()];
-    let mut pending: HashMap<&str, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (*name, i))
-        .collect();
+    let mut pending: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, &name) in names.iter().enumerate() {
+        pending.entry(name).or_default().push(i);
+    }
 
     if !pending.is_empty() {
         for_each_kernel_symbols(|(symbol, addr)| {
-            if let Some(i) = pending.remove(symbol.as_str()) {
-                addrs[i] = Some(*addr);
+            if let Some(indices) = pending.remove(symbol.as_str()) {
+                for i in indices {
+                    addrs[i] = Some(*addr);
+                }
             }
 
             Ok(!pending.is_empty())

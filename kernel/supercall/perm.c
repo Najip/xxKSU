@@ -8,6 +8,11 @@ bool only_root(void)
 	return current_uid().val == 0;
 }
 
+bool require_load_policy_perm(void)
+{
+	return ksu_require_load_policy_perm();
+}
+
 bool manager_or_root(void)
 {
 	return current_uid().val == 0 || is_manager();

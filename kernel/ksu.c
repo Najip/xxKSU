@@ -26,9 +26,7 @@
 #include "ss/services.h"
 #include "ss/symtab.h"
 #include "xfrm.h"
-#ifndef KSU_COMPAT_USE_SELINUX_STATE
 #include "avc.h"
-#endif
 
 // uapi
 #include "include/uapi/app_profile.h"
@@ -72,8 +70,8 @@
 #include "selinux/selinux.h"
 #include "selinux/sepolicy.h"
 
-#ifdef CONFIG_KSU_DISABLE_32BIT_HOOKS
-#undef CONFIG_COMPAT
+#if defined(CONFIG_COMPAT) && !defined(CONFIG_KSU_DISABLE_32BIT_HOOKS)
+#define KSU_HOOK_COMPAT
 #endif
 
 // syscall table defs and patcher
@@ -90,7 +88,9 @@
 
 #ifdef CONFIG_ARM64
 #include "downstream/arm64_branch_patch.h"
+#ifdef CONFIG_KSU_HACK_ARM64_BRANCH_LINK
 #include "downstream/arm64_syscall_table_mirror.h"
+#endif
 #include "downstream/arm64_tiny_trampoline.h"
 #endif
 
@@ -182,45 +182,40 @@
 #endif
 
 // track backports and other quirks here
-// ref: kernel_compat.c, Makefile
+// ref: kernel_compat.h, Makefile
 // yes looks nasty
 #if defined(CONFIG_KSU_DEBUG)
 	#define FEAT_1 " +debug"
 #else
 	#define FEAT_1 ""
 #endif
-#if defined(CONFIG_KSU_EXTRAS)
-	#define FEAT_2 " +extras"
+#if defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
+	#define FEAT_2 " +syscall_table_hook"
 #else
 	#define FEAT_2 ""
 #endif
-#if defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
-	#define FEAT_3 " +syscall_table_hook"
+#if !defined(CONFIG_KSU_LSM_SECURITY_HOOKS)
+	#define FEAT_3 " -lsm_hooks"
 #else
 	#define FEAT_3 ""
 #endif
-#if !defined(CONFIG_KSU_LSM_SECURITY_HOOKS)
-	#define FEAT_4 " -lsm_hooks"
+#if defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
+	#define FEAT_4 " +arm64_branch_link"
 #else
 	#define FEAT_4 ""
 #endif
-#if defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
-	#define FEAT_5 " +arm64_branch_link"
+#if defined(MODULE)
+	#define FEAT_5 " +lkm"
 #else
 	#define FEAT_5 ""
 #endif
-#if defined(KSU_COMPAT_HAS_EXPORTED_POLICY_RWLOCK)
-	#define FEAT_6 " +policy_rwlock"
+#if defined(CONFIG_KSU_HOSTSREDIRECT)
+	#define FEAT_6 " +hostsredirect"
 #else
 	#define FEAT_6 ""
 #endif
-#if defined(MODULE)
-	#define FEAT_7 " +lkm"
-#else
-	#define FEAT_7 ""
-#endif
 
-#define EXTRA_FEATURES FEAT_1 FEAT_2 FEAT_3 FEAT_4 FEAT_5 FEAT_6 FEAT_7
+#define EXTRA_FEATURES FEAT_1 FEAT_2 FEAT_3 FEAT_4 FEAT_5 FEAT_6
 
 static inline void ksu_print_build_info(void)
 {
@@ -310,7 +305,9 @@ module_param(allow_shell, bool, 0);
 
 static int __init kernelsu_lkm_init(void)
 {
-	kernelsu_init();
+	int ret = kernelsu_init();
+	if (ret)
+		return ret;
 
 	// list_del(&THIS_MODULE->list);
 	kobject_del(&THIS_MODULE->mkobj.kobj); // tiann/KernelSU fefb02e
@@ -331,7 +328,6 @@ static int __init kernelsu_lkm_init(void)
 	on_boot_completed();
 
 	ksu_feature_apply_forced();
-	kthread_run(ksu_disable_preinit_branch, nullptr, "kthread");
 
 	if (!!getenforce())
 		return 0;

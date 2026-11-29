@@ -17,6 +17,7 @@ import me.weishu.kernelsu.ui.util.execKsud
 import me.weishu.kernelsu.ui.util.getFeaturePersistValue
 import me.weishu.kernelsu.ui.util.getFeatureValue
 import me.weishu.kernelsu.ui.util.getFeatureStatus
+import me.weishu.kernelsu.ui.util.getRootShell
 import java.security.SecureRandom
 
 private const val SETTINGS_PREFS = "settings"
@@ -219,7 +220,7 @@ class SettingsRepositoryImpl : SettingsRepository {
 
     override fun setAdbRootEnabled(enabled: Boolean): Boolean =
         if (execKsud("feature set adb_root ${if (enabled) 1 else 0}", true)) {
-            ShellUtils.fastCmd("setprop ctl.restart adbd")
+            ShellUtils.fastCmd(getRootShell(), "setprop ctl.restart adbd")
             true
         } else {
             false

@@ -27,7 +27,10 @@ static __always_inline void ksu_hosts_file_redirect(const char __user *filename,
 	if (likely(!ksu_kernel_umount_enabled))
 		return;
 
-	constexpr char hf[] = "/system/etc/hosts";
+	if (unlikely(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_DIRECTORY)))
+		return;
+
+	alignas(8) constexpr char hf[] = "/system/etc/hosts";
 
 	uint64_t *hf_p = (uint64_t *)hf;
 	uint64_t __user *fn_p = (uint64_t __user *)untagged_addr((void *)filename);
@@ -102,11 +105,10 @@ asmlinkage long hook_aarch64_openat(const struct pt_regs *regs)
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return __arm64_sys_openat(regs);
 }
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 static syscall_fn_t armeabi_openat __read_mostly = nullptr;
 extern long __arm64_compat_sys_openat(const struct pt_regs *regs);
 asmlinkage long hook_armeabi_openat(const struct pt_regs *regs)
@@ -118,10 +120,9 @@ asmlinkage long hook_armeabi_openat(const struct pt_regs *regs)
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return __arm64_compat_sys_openat(regs);
 }
-#endif // CONFIG_COMPAT
+#endif // KSU_HOOK_COMPAT
 #else /* < 4.19 */
 static void *aarch64_openat __read_mostly = nullptr;
 asmlinkage long hook_aarch64_openat(int dfd, const char __user *filename, int flags, umode_t mode)
@@ -130,12 +131,10 @@ asmlinkage long hook_aarch64_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return sys_openat(dfd, filename, flags, mode);
 }
 
-#ifdef CONFIG_COMPAT
-extern const void *compat_sys_call_table[];
+#ifdef KSU_HOOK_COMPAT
 static void *armeabi_openat __read_mostly = nullptr;
 asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int flags, umode_t mode)
 {
@@ -143,30 +142,13 @@ asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return compat_sys_openat(dfd, filename, flags, mode);
 }
-#endif // CONFIG_COMPAT
+#endif // KSU_HOOK_COMPAT
 #endif  /* < 4.19 */
 
 #else /* ARM */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
-static syscall_fn_t armeabi_openat __read_mostly = nullptr;
-extern long sys_openat(const struct pt_regs *regs);
-asmlinkage long hook_armeabi_openat(const struct pt_regs *regs)
-{
-	const char __user *filename = (const char __user *)regs->regs[1];
-	int flags = (int)regs->regs[2];
-
-	int fd = -1;
-	ksu_hosts_file_redirect(filename, flags, &fd);
-	if (fd != -1)
-		return fd;
-orig_fn:
-	return sys_openat(regs);
-}
-#else /* < 4.19 */
 static void *armeabi_openat __read_mostly = nullptr;
 asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int flags, umode_t mode)
 {
@@ -174,28 +156,29 @@ asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return sys_openat(dfd, filename, flags, mode);
 }
-#endif /* < 4.19 */
 #endif /* ARM */
 
 static void ksu_hostsredirect_init()
 {
 	// we unhook at boot complete if /data/adb/hosts does not exist
 	struct path kpath;
-	if (!!kern_path("/data/adb/hosts", 0, &kpath))
+	const struct cred *saved = override_creds(ksu_cred);
+	int err = kern_path("/data/adb/hosts", 0, &kpath);
+	revert_creds(saved);
+	if (err)
 		return;
 
 	path_put(&kpath);
 	pr_info("ksu_hostsredirect: /data/adb/hosts found! hooking sys_openat \n");
 #ifdef CONFIG_ARM64
 	replace_syscall((void *)&aarch64_openat, __AARCH64_openat, (void *)hook_aarch64_openat, native_sct);
-# ifdef CONFIG_COMPAT
+# ifdef KSU_HOOK_COMPAT
 	replace_syscall((void *)&armeabi_openat, __ARMEABI_openat, (void *)hook_armeabi_openat, compat_sct);
 # endif
 #else
-	replace_syscall((void *)&armeabi_openat, __AARCH64_openat, (void *)hook_armeabi_openat, native_sct);
+	replace_syscall((void *)&armeabi_openat, __ARMEABI_openat, (void *)hook_armeabi_openat, native_sct);
 #endif
 	return;
 }

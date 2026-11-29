@@ -641,7 +641,7 @@ pub fn open_sulog_fd() -> Result<OwnedFd> {
 
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         bail!(
-            "open_sulog_fd: set cloexec flags: {}",
+            "open_sulog_fd: set O_NONBLOCK flag: {}",
             io::Error::last_os_error()
         )
     }

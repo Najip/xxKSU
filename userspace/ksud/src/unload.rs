@@ -1,6 +1,7 @@
 use anyhow::Result;
 use log::{info, warn};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use crate::utils;
@@ -64,7 +65,10 @@ fn find_ksu_fd_holders() -> Vec<i32> {
             let link_path = fd_entry.path();
             if let Ok(target) = fs::read_link(&link_path) {
                 let target_str = target.to_string_lossy();
-                if target_str.contains("[ksu_driver") || target_str.contains("[ksu_fdwrapper]") {
+                if target_str.contains("[ksu_driver")
+                    || target_str.contains("[ksu_fdwrapper]")
+                    || target_str.contains("[ksu_sulog]")
+                {
                     pids.push(pid);
                     break;
                 }
@@ -95,7 +99,10 @@ fn close_ksu_fds() {
         };
         if let Ok(target) = fs::read_link(entry.path()) {
             let target_str = target.to_string_lossy();
-            if target_str.contains("[ksu_driver") || target_str.contains("[ksu_fdwrapper]") {
+            if target_str.contains("[ksu_driver")
+                || target_str.contains("[ksu_fdwrapper]")
+                || target_str.contains("[ksu_sulog]")
+            {
                 info!("unload: closing fd {fd} -> {target_str}");
                 unsafe {
                     libc::close(fd);
@@ -136,7 +143,22 @@ pub fn unload() -> Result<()> {
         kill_pids(&fd_pids, libc::SIGKILL);
     }
 
-    // 3. Close all our own ksu_driver and ksu_fdwrapper fds
+    // Wait briefly for killed tasks to exit and release driver fds
+    let mut waited_pids: Vec<i32> = su_pids;
+    waited_pids.extend(fd_pids);
+    if !waited_pids.is_empty() {
+        for _ in 0..20 {
+            let alive = waited_pids
+                .iter()
+                .any(|pid| Path::new(&format!("/proc/{pid}")).exists());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    // 3. Close all our own ksu_driver, ksu_fdwrapper, and ksu_sulog fds
     info!("unload: closing all ksu fds...");
     close_ksu_fds();
 

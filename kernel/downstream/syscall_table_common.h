@@ -23,12 +23,12 @@ extern void *sys_call_table[];
 #endif
 #endif // < 4.19, ARM
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0) && defined(CONFIG_COMPAT)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0) && defined(KSU_HOOK_COMPAT)
 extern const void *compat_sys_call_table[];
 #endif
 
 static void *native_sct __read_mostly = (void *)sys_call_table;
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 static void *compat_sct __read_mostly = (void *)compat_sys_call_table;
 #endif
 

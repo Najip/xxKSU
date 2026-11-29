@@ -13,23 +13,30 @@ fn get_git_version() -> Result<(u32, String), std::io::Error> {
     let output = Command::new("git")
         .args(["rev-list", "--count", "HEAD"])
         .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("git rev-list failed"));
+    }
 
-    let output = output.stdout;
-    let version_code = String::from_utf8(output).expect("Failed to read git count stdout");
+    let version_code = String::from_utf8(output.stdout)
+        .map_err(|_| std::io::Error::other("Failed to read git count stdout"))?;
     let version_code: u32 = version_code
         .trim()
         .parse()
         .map_err(|_| std::io::Error::other("Failed to parse git count"))?;
     let version_code = 30000 + version_code - 92;
 
-    let version_name = String::from_utf8(
-        Command::new("git")
-            .args(["describe", "--tags", "--always"])
-            .output()?
-            .stdout,
-    )
-    .map_err(|_| std::io::Error::other("Failed to read git describe stdout"))?;
-    let version_name = version_name.trim_start_matches('v').to_string();
+    let describe = Command::new("git")
+        .args(["describe", "--tags", "--match", "v*", "--always"])
+        .output()?;
+    if !describe.status.success() {
+        return Err(std::io::Error::other("git describe failed"));
+    }
+    let version_name = String::from_utf8(describe.stdout)
+        .map_err(|_| std::io::Error::other("Failed to read git describe stdout"))?;
+    let version_name = version_name.trim().trim_start_matches('v').to_string();
+    if version_name.is_empty() {
+        return Err(std::io::Error::other("Empty git describe output"));
+    }
     Ok((version_code, version_name))
 }
 
@@ -233,6 +240,7 @@ fn main() {
             (0, "0.0.0".to_string())
         }
     };
+    println!("cargo:rerun-if-env-changed=KSU_PACKAGE_NAME");
     if env::var("KSU_PACKAGE_NAME").is_err() {
         println!("cargo:rustc-env=KSU_PACKAGE_NAME=me.weishu.kernelsu");
     }
@@ -242,6 +250,10 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
     if target_os == "android" {
         configure_bindgen();
-        cc::Build::new() .file("src/compat.c") .flag("-std=gnu23") .compile("compat");
+        println!("cargo:rerun-if-changed=src/compat.c");
+        cc::Build::new()
+            .file("src/compat.c")
+            .flag("-std=gnu23")
+            .compile("compat");
     }
 }

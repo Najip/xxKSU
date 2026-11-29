@@ -1,8 +1,10 @@
 #include <string>
+#include <cerrno>
+#include <cstdarg>
+#include <cstring>
 #include <dlfcn.h>
 #include <cstdlib>
 #include <unistd.h>
-#include <vector>
 #include <sys/system_properties.h>
 
 // Skip drop privileges
@@ -27,13 +29,17 @@ static struct prop_info g_adb_root_prop;
 extern "C" [[gnu::visibility("default"), gnu::used]]
 const prop_info* __system_property_find(const char* name) {
     static decltype(__system_property_find) *system_property_find_fn = nullptr;
-    if (strcmp(name, "service.adb.root") == 0) {
+    if (name && strcmp(name, "service.adb.root") == 0) {
         return &g_adb_root_prop;
     }
-    if (!system_property_find_fn) {
-        system_property_find_fn = (decltype(system_property_find_fn)) dlsym(RTLD_NEXT, "__system_property_find");
+    auto fn = __atomic_load_n(&system_property_find_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (decltype(fn)) dlsym(RTLD_NEXT, "__system_property_find");
+        if (fn) {
+            __atomic_store_n(&system_property_find_fn, fn, __ATOMIC_RELEASE);
+        }
     }
-    return system_property_find_fn(name);
+    return fn ? fn(name) : nullptr;
 }
 
 extern "C" [[gnu::visibility("default"), gnu::used]]
@@ -47,35 +53,50 @@ void __system_property_read_callback(const prop_info* pi,
         }
         return;
     }
-    if (!orig_fn) {
-        orig_fn = (decltype(orig_fn)) dlsym(RTLD_NEXT, "__system_property_read_callback");
+    auto fn = __atomic_load_n(&orig_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (decltype(fn)) dlsym(RTLD_NEXT, "__system_property_read_callback");
+        if (fn) {
+            __atomic_store_n(&orig_fn, fn, __ATOMIC_RELEASE);
+        }
     }
-    orig_fn(pi, callback, cookie);
+    if (fn) {
+        fn(pi, callback, cookie);
+    }
 }
 
 // If the user creates ksurc, use ksurc instead of mkshrc
 // https://cs.android.com/android/platform/superproject/+/android-latest-release:packages/modules/adb/daemon/shell_service.cpp;l=389-394
 extern "C" [[gnu::visibility("default"), gnu::used]]
 int execle(const char *pathname, const char *arg, ...) {
-    std::vector<const char *> argv_list;
+    constexpr size_t kMaxArgs = 256;
+    constexpr size_t kMaxEnvs = 256;
+    const char *argv_list[kMaxArgs];
+    const char *env_list[kMaxEnvs];
+    size_t argc = 0;
+    size_t envc = 0;
+
     va_list va;
     va_start(va, arg);
 
-    // start dump argv
+    // Async-signal-safe post-fork argv collection (no heap allocation)
     if (arg != nullptr) {
-        argv_list.push_back(arg);
+        argv_list[argc++] = arg;
         const char *next;
         while ((next = va_arg(va, const char*)) != nullptr) {
-            argv_list.push_back(next);
+            if (argc + 1 >= kMaxArgs) {
+                va_end(va);
+                errno = E2BIG;
+                return -1;
+            }
+            argv_list[argc++] = next;
         }
     }
-    argv_list.push_back(nullptr);
+    argv_list[argc] = nullptr;
 
     char *const *old_envp = va_arg(va, char* const*);
     va_end(va);
 
-    // start dump envp
-    std::vector<const char *> env_list;
     bool ksurc_exists = (access("/data/adb/ksu/.ksurc", F_OK) == 0);
     const char *ksu_env_str = "ENV=/data/adb/ksu/.ksurc";
 
@@ -86,20 +107,23 @@ int execle(const char *pathname, const char *arg, ...) {
             if (ksurc_exists && strncmp(old_envp[i], "ENV=", 4) == 0) {
                 continue;
             }
-            env_list.push_back(old_envp[i]);
+            if (envc + 2 >= kMaxEnvs) {
+                errno = E2BIG;
+                return -1;
+            }
+            env_list[envc++] = old_envp[i];
         }
     }
 
     if (ksurc_exists) {
-        // push our ENV in here!!!
-        env_list.push_back(ksu_env_str);
+        env_list[envc++] = ksu_env_str;
     }
-    env_list.push_back(nullptr);
+    env_list[envc] = nullptr;
 
     // skip origin execle, because we already completed everything of execle
     return execve(pathname,
-                  const_cast<char *const *>(argv_list.data()),
-                  const_cast<char *const *>(env_list.data()));
+                  const_cast<char *const *>(argv_list),
+                  const_cast<char *const *>(env_list));
 }
 
 // skip setcon
@@ -109,7 +133,7 @@ int selinux_android_setcon(const char *con) {
     return 0;
 }
 
-[[gnu::used, gnu::constructor(0)]]
+[[gnu::used, gnu::constructor]]
 void Init() {
     unsetenv("LD_PRELOAD");
     unsetenv("LD_LIBRARY_PATH");

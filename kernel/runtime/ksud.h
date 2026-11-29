@@ -4,7 +4,6 @@
 #define KSUD_PATH "/data/adb/ksud"
 
 void ksu_ksud_init();
-void ksu_ksud_exit();
 
 static void ksu_stop_input_hook_runtime();
 

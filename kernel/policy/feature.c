@@ -23,7 +23,7 @@ static int parse_feature_id(const char *name, u32 *id)
 	u32 i;
 
 	if (!kstrtou32(name, 10, id)) {
-		return *id < KSU_FEATURE_MAX ? 0 : -EINVAL;
+		return (*id < KSU_FEATURE_MAX && feature_names[*id]) ? 0 : -EINVAL;
 	}
 
 	for (i = 0; i < KSU_FEATURE_MAX; i++) {

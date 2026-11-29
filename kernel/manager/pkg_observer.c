@@ -32,14 +32,14 @@ static noinline void ksu_grab_data_system_inode()
 		return;
 	}
 
-	system_dir_inode_ptr = (void *)d_inode(path.dentry);
-	pr_info("renameat: cached /data/system d_inode: 0x%lx\n", system_dir_inode_ptr);
+	WRITE_ONCE(system_dir_inode_ptr, (void *)d_inode(path.dentry));
+	pr_info("renameat: cached /data/system d_inode: 0x%lx\n", (uintptr_t)d_inode(path.dentry));
 	path_put(&path);
 }
 
 static noinline void ksu_rename_observer_slow(struct dentry *old_dentry, struct dentry *new_dentry)
 {
-	system_dir_inode_ptr = nullptr; // reset cached inode
+	WRITE_ONCE(system_dir_inode_ptr, nullptr); // reset cached inode
 
 	char path[128];
 	char *buf = dentry_path_raw(new_dentry, path, sizeof(path) - 1);
@@ -48,10 +48,12 @@ static noinline void ksu_rename_observer_slow(struct dentry *old_dentry, struct 
 		return;
 	}
 
-	if (!strnstr(buf, "/system/packages.list", 128))
+	path[sizeof(path) - 1] = '\0';
+	size_t max_len = sizeof(path) - (size_t)(buf - path);
+	if (!strnstr(buf, "/system/packages.list", max_len))
 		return;
 
-	pr_info("renameat: %s -> %s, new path: %s\n", old_dentry->d_iname, new_dentry->d_iname, buf);
+	pr_info("renameat: %s -> %s, new path: %s\n", old_dentry->d_name.name, new_dentry->d_name.name, buf);
 	track_throne(false);
 	return;
 }
@@ -80,10 +82,13 @@ static inline void ksu_rename_observer(struct dentry *old_dentry, struct dentry 
 		return;
 
 	// cache dir inode, we try to go for fast path, lockless
-	if (unlikely(!system_dir_inode_ptr))
+	void *cached_inode = READ_ONCE(system_dir_inode_ptr);
+	if (unlikely(!cached_inode)) {
 		ksu_grab_data_system_inode();
+		cached_inode = READ_ONCE(system_dir_inode_ptr);
+	}
 
-	if (unlikely(!system_dir_inode_ptr))
+	if (unlikely(!cached_inode))
 		goto slow_path;
 
 	if (unlikely(!new_dentry->d_parent || !new_dentry->d_parent->d_inode))
@@ -97,10 +102,10 @@ static inline void ksu_rename_observer(struct dentry *old_dentry, struct dentry 
 	 * alternatively we can use packages.list inode change as trigger too, however,
 	 * we need to save last state. more writes.
 	 */
-	if (unlikely((void *)new_dentry->d_parent->d_inode != system_dir_inode_ptr))
+	if (unlikely((void *)new_dentry->d_parent->d_inode != cached_inode))
 		goto slow_path;
 
-	pr_info("renameat: %s -> %s, /data/system d_inode: 0x%lx \n", old_dentry->d_iname, new_dentry->d_iname, system_dir_inode_ptr);
+	pr_info("renameat: %s -> %s, /data/system d_inode: 0x%lx \n", old_dentry->d_name.name, new_dentry->d_name.name, (uintptr_t)cached_inode);
 	track_throne(false);
 	return;
 

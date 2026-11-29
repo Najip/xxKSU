@@ -84,7 +84,7 @@ static __nocfi bool verify_selinux_cred_free(void *fn_ptr)
 	// ref: https://elixir.bootlin.com/linux/v3.18.140/source/security/selinux/hooks.c#L3474
 	void (*selinux_cred_free_fn)(struct cred *) = fn_ptr;
 
-	struct cred dummy_cred;
+	struct cred dummy_cred = { 0 };
 
 	// explicitly set it to NULL
 	// make sure this happens!
@@ -137,7 +137,7 @@ next_iter:
 	if (i < total_slots)
 		goto density_verify_start;
 
-	pr_info("LSM: density: valid: %lu slots: %lu \n", valid_ptr, total_slots);
+	pr_info("LSM: density: valid: %d slots: %d \n", valid_ptr, total_slots);
 
 	// maybe increase to 75% or something?
 	return (valid_ptr > (total_slots / 2));
@@ -164,15 +164,6 @@ static bool check_candidate(uintptr_t addr)
 	if (!candidate->cred_free)
 		return false;
 
-#if 0 // def CONFIG_KALLSYMS // not always available, but it wont hurt to try.
-	uintptr_t ksym_ptr = (uintptr_t)kallsyms_lookup_name("selinux_cred_free");
-	if (unlikely(ksym_ptr != (uintptr_t)candidate->cred_free))
-		goto test_fn;
-
-	pr_info("LSM: found: selinux_cred_free: 0x%lx probe: 0x%lx \n", (uintptr_t)ksym_ptr, (uintptr_t)candidate->cred_free);
-	return true;
-test_fn:
-#endif
 	// oh yeah I am so confident that this is it, we might as well show off.
 	pr_info("LSM: candidate: selinux_cred_free @ 0x%lx\n", (uintptr_t)candidate->cred_free);
 	return verify_selinux_cred_free((void *)candidate->cred_free);
@@ -282,8 +273,8 @@ static void set_selinux_ops()
 #ifdef CONFIG_KALLSYMS
 static void print_lsm_symbol(uintptr_t sym1, uintptr_t sym2)
 {
-	char buf1[KSYM_NAME_LEN] = "(undefined)";
-	char buf2[KSYM_NAME_LEN] = "(undefined)";
+	char buf1[KSYM_SYMBOL_LEN] = "(undefined)";
+	char buf2[KSYM_SYMBOL_LEN] = "(undefined)";
 	sprint_symbol_no_offset(buf1, sym1);
 	sprint_symbol_no_offset(buf2, sym2);
 	pr_info("LSM: exchange: %s with hook: %s \n", buf1, buf2);
@@ -295,7 +286,7 @@ static void print_lsm_symbol(uintptr_t sym1, uintptr_t sym2)
 #define LSM_HACK_INIT(lsm_name, hook_fn)							\
 do {												\
 	struct security_operations *ops = (struct security_operations *)selinux_ops_addr;	\
-	if (!ops) break;									\
+	if (!ops || !ops->lsm_name) break;							\
 	pr_info("LSM: Initializing hook for %s -> %s\n", #lsm_name, #hook_fn);			\
 	patch_ptr_slot_kick_cpu((void **)&orig_##lsm_name, (void *)ops->lsm_name);		\
 	pr_info("LSM: %s: slot: 0x%lx hook: 0x%lx\n", 						\

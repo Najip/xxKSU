@@ -13,19 +13,18 @@ void ksu_preinit_exit(void);
 // NOTE: even if this has to be enabled by default, this has better codegen on execve.
 DEFINE_STATIC_KEY_FALSE(ksu_preinit_key);
 
-static inline void ksu_preinit_execve(void **filename_kernel, const char __user **filename_user, void *u_argv, void *u_envp);
+static inline int ksu_preinit_execve(void **filename_kernel, const char __user **filename_user, void *u_argv, void *u_envp);
 
 static int ksu_disable_preinit_branch(void *data)
 {
 	static bool disabled = false;
-	if (disabled)
+	if (__atomic_exchange_n(&disabled, true, __ATOMIC_ACQ_REL))
 		return 0;
 
 	pr_info("preinit: remove preinit execve branches\n");
 	static_branch_disable(&ksu_preinit_key);
 	kick_all_cpus_sync();
 
-	disabled = true;
 	return 0;
 }
 #else
@@ -33,7 +32,7 @@ static int ksu_disable_preinit_branch(void *data)
 #define ksu_preinit_init() do { } while (0)
 #define ksu_preinit_exit() do { } while (0)
 
-#define ksu_preinit_execve(...)	do { } while (0)
+#define ksu_preinit_execve(...)	(0)
 
 static int ksu_disable_preinit_branch(void *data) { return 0; }
 

@@ -83,7 +83,7 @@ static struct filename *ksu_getname_flags(const char __user *filename, int flags
 {
 	assume(!!&getname_flags);
 	struct filename *filename_post = ((typeof(ksu_getname_flags) *)(void *)getname_flags)(filename, flags, empty);
-	if (likely(IS_ERR(filename_post)))
+	if (likely(IS_ERR_OR_NULL(filename_post)))
 		return filename_post;
 
 	char *filename_ptr = (char *)filename_post->name;
@@ -100,7 +100,7 @@ static struct filename *ksu_getname_flags(const char __user *filename, int flags
 
 	return filename_post;
 }
-#endif // >= 3.14
+#endif // >= 3.19
 static int ksu_user_path_at_empty(int dfd, const char __user *name, unsigned flags, struct path *path, int *empty)
 {
 	ksu_handle_faccessat(&dfd, &name, &flags, nullptr);
@@ -128,7 +128,7 @@ static int ksu_user_path_at(int dfd, const char __user *name, unsigned flags, st
  */
 KEEP_SYMBOL_NO_TAIL int ksu_vfs_statx(int dfd, struct filename *restrict filename, int flags, struct kstat *restrict stat, u32 request_mask)
 {
-	if (likely(IS_ERR(filename)))
+	if (likely(IS_ERR_OR_NULL(filename)))
 		goto orig_fn;
 
 	char *filename_ptr = (char *)filename->name;
@@ -163,14 +163,22 @@ KEEP_SYMBOL_NO_TAIL int ksu_vfs_fstatat(int dfd, const char __user *filename, st
 // execve
 KEEP_SYMBOL_NO_TAIL int ksu_do_execveat_common(int fd, struct filename *filename, struct user_arg_ptr argv, struct user_arg_ptr envp, int flags)
 {
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (unlikely(ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags))) {
+		if (!IS_ERR_OR_NULL(filename))
+			putname(filename);
+		return 0;
+	}
 	return ksu_do_execveat_common(fd, filename, argv, envp, flags);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
 KEEP_SYMBOL_NO_TAIL int ksu_do_execve_file(int fd, struct filename *restrict filename, struct user_arg_ptr argv, struct user_arg_ptr envp, int flags, struct file *restrict file)
 {
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (unlikely(ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags))) {
+		if (!IS_ERR_OR_NULL(filename))
+			putname(filename);
+		return 0;
+	}
 	return ksu_do_execve_file(fd, filename, argv, envp, flags, file);
 }
 #endif // < 5.9
@@ -179,20 +187,25 @@ KEEP_SYMBOL_NO_TAIL int ksu_do_execve_file(int fd, struct filename *restrict fil
 struct filename;
 __overloaded KEEP_SYMBOL_NO_TAIL int ksu_do_execve_common_struct(struct filename *filename, struct user_arg_ptr argv, struct user_arg_ptr envp)
 {
-	ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+	if (unlikely(ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0))) {
+		if (!IS_ERR_OR_NULL(filename))
+			putname(filename);
+		return 0;
+	}
 	return ksu_do_execve_common_struct(filename, argv, envp);
 }
 
 __overloaded KEEP_SYMBOL_NO_TAIL int ksu_do_execve_common_char(const char *filename, struct user_arg_ptr argv, struct user_arg_ptr envp)
 {
-	ksu_legacy_execve_sucompat(&filename, &argv, &envp);
+	if (unlikely(ksu_legacy_execve_sucompat(&filename, &argv, &envp)))
+		return 0;
 	return ksu_do_execve_common_char(filename, argv, envp);
 }
 #endif // < 3.19
 #pragma GCC diagnostic pop
 #undef KEEP_SYMBOL_NO_TAIL
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
 #define syscall_lookup(name) kallsyms_lookup_retry("__arm64_" name)
 #else
 #define syscall_lookup(name) kallsyms_lookup_retry(name)
@@ -219,15 +232,6 @@ __overloaded KEEP_SYMBOL_NO_TAIL int ksu_do_execve_common_char(const char *filen
 #define patch_arm64_branches(callsite, symbol_addr, hook) \
 	arm64_b_or_bl_patch(callsite, ksu_get_ksym_size32(callsite), symbol_addr, (uintptr_t)hook)
 
-#if 0 /* old impl */
-#define ksu_self_patch_hook(hook_fn, tgt) ({							\
-	uintptr_t hook_p = kernel_function_lookup(hook_fn);					\
-	int ret = arm64_b_or_bl_patch(hook_p, ksu_get_ksym_size32(hook_p), hook_p, tgt);	\
-	pr_info("patch_hook: %s ret: %d \n", #hook_fn, ret);					\
-	ret;											\
-})
-#endif /* old impl */
-
 static int bl_hook_faccessat(void)
 {
 	int ret;
@@ -251,7 +255,7 @@ static int bl_hook_faccessat(void)
 		goto unhook_sct;
 bail1:
 not_compatible1:;
-#endif // >= 3.14
+#endif // >= 3.19
 	if (!__builtin_types_compatible_p(typeof(user_path_at_empty), typeof(ksu_user_path_at_empty)))
 		goto not_compatible2;
 
@@ -304,7 +308,7 @@ not_compatible3:;
 
 unhook_sct:
 	restore_syscall((void *)&aarch64_faccessat, __AARCH64_faccessat, (void *)hook_aarch64_faccessat, native_sct);
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 	restore_syscall((void *)&armeabi_faccessat, __ARMEABI_faccessat, (void *)hook_armeabi_faccessat, compat_sct);
 #endif
 	return ret;
@@ -312,7 +316,8 @@ unhook_sct:
 
 static inline int bl_hook_vfs_statx(void)
 {
-	int ret;
+	int ret_native;
+	int ret_compat = 0;
 	uintptr_t target_callsite;
 	uintptr_t symbol_addr;
 	uintptr_t target_hook = (uintptr_t)&ksu_vfs_statx;
@@ -324,32 +329,30 @@ static inline int bl_hook_vfs_statx(void)
 		return -ENOENT;
 
 	// patch our hook handler first
-	ret = ksu_self_patch_hook(ksu_vfs_statx, symbol_addr);
-	if (ret)
-		return ret;
+	ret_native = ksu_self_patch_hook(ksu_vfs_statx, symbol_addr);
+	if (ret_native)
+		return ret_native;
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_newfstatat->vfs_statx ret: %d \n", ret);
-	if (!ret)
+	ret_native = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_newfstatat->vfs_statx ret: %d \n", ret_native);
+	if (!ret_native)
 		restore_syscall((void *)&aarch64_newfstatat, __AARCH64_newfstatat, (void *)hook_aarch64_newfstatat, native_sct);
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	target_callsite = syscall_lookup("sys_fstatat64");
-	symbol_addr = kallsyms_lookup_retry("vfs_statx");
-	if (!symbol_addr)
-		return -ENOENT;
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_fstatat64->vfs_statx ret: %d \n", ret);
-	if (!ret)
+	ret_compat = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_fstatat64->vfs_statx ret: %d \n", ret_compat);
+	if (!ret_compat)
 		restore_syscall((void *)&armeabi_fstatat64, __ARMEABI_fstatat64, (void *)hook_armeabi_fstatat64, compat_sct);
 #endif
-	return ret;
+	return ret_native ? ret_native : ret_compat;
 }
 
 static inline int bl_hook_vfs_fstatat(void)
 {
-	int ret;
+	int ret_native;
+	int ret_compat = 0;
 	uintptr_t target_callsite;
 	uintptr_t symbol_addr;
 	uintptr_t target_hook = (uintptr_t)&ksu_vfs_fstatat;
@@ -361,24 +364,24 @@ static inline int bl_hook_vfs_fstatat(void)
 		return -ENOENT;
 
 	// patch our hook handler first
-	ret = ksu_self_patch_hook(ksu_vfs_fstatat, symbol_addr);
-	if (ret)
-		return ret;
+	ret_native = ksu_self_patch_hook(ksu_vfs_fstatat, symbol_addr);
+	if (ret_native)
+		return ret_native;
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_newfstatat->vfs_fstatat ret: %d \n", ret);
-	if (!ret)
+	ret_native = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_newfstatat->vfs_fstatat ret: %d \n", ret_native);
+	if (!ret_native)
 		restore_syscall((void *)&aarch64_newfstatat, __AARCH64_newfstatat, (void *)hook_aarch64_newfstatat, native_sct);
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	target_callsite = syscall_lookup("sys_fstatat64");
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_fstatat64->vfs_fstatat ret: %d \n", ret);
-	if (!ret)
+	ret_compat = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_fstatat64->vfs_fstatat ret: %d \n", ret_compat);
+	if (!ret_compat)
 		restore_syscall((void *)&armeabi_fstatat64, __ARMEABI_fstatat64, (void *)hook_armeabi_fstatat64, compat_sct);
 #endif
-	return ret;
+	return ret_native ? ret_native : ret_compat;
 }
 
 static int bl_hook_newfstatat(void)
@@ -391,7 +394,8 @@ static int bl_hook_newfstatat(void)
 
 static inline int bl_hook_do_execveat_common(void)
 {
-	int ret, ret2;
+	int ret_native, ret2;
+	int ret_compat = 0;
 	uintptr_t symbol_addr;
 	uintptr_t target_callsite;
 	uintptr_t target_callsite2;
@@ -405,13 +409,13 @@ static inline int bl_hook_do_execveat_common(void)
 		return -ENOENT;
 
 	// patch our hook handler first
-	ret = ksu_self_patch_hook(ksu_do_execveat_common, symbol_addr);
-	if (ret)
-		return ret;
+	ret_native = ksu_self_patch_hook(ksu_do_execveat_common, symbol_addr);
+	if (ret_native)
+		return ret_native;
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_execve->do_execveat_common ret: %d \n", ret);
-	if (!ret)
+	ret_native = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_execve->do_execveat_common ret: %d \n", ret_native);
+	if (!ret_native)
 		restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
 
 	ret2 = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite2, symbol_addr, target_hook);
@@ -419,13 +423,13 @@ static inline int bl_hook_do_execveat_common(void)
 	if (!ret2)
 		restore_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	target_callsite = syscall_lookup("compat_sys_execve");
 	target_callsite2 = syscall_lookup("compat_sys_execveat");
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: compat_sys_execve->do_execveat_common ret: %d \n", ret);
-	if (!ret)
+	ret_compat = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: compat_sys_execve->do_execveat_common ret: %d \n", ret_compat);
+	if (!ret_compat)
 		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
 
 	ret2 = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite2, symbol_addr, target_hook);
@@ -433,13 +437,14 @@ static inline int bl_hook_do_execveat_common(void)
 	if (!ret2)
 		restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
 #endif
-	return ret;
+	return ret_native ? ret_native : ret_compat;
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
 static inline int bl_hook_do_execve_file(void)
 {
-	int ret, ret2;
+	int ret_native, ret2;
+	int ret_compat = 0;
 	uintptr_t symbol_addr;
 	uintptr_t target_callsite;
 	uintptr_t target_callsite2;
@@ -453,13 +458,13 @@ static inline int bl_hook_do_execve_file(void)
 		return -ENOENT;
 
 	// patch our hook handler first
-	ret = ksu_self_patch_hook(ksu_do_execve_file, symbol_addr);
-	if (ret)
-		return ret;
+	ret_native = ksu_self_patch_hook(ksu_do_execve_file, symbol_addr);
+	if (ret_native)
+		return ret_native;
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_execve->__do_execve_file ret: %d \n", ret);
-	if (!ret)
+	ret_native = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_execve->__do_execve_file ret: %d \n", ret_native);
+	if (!ret_native)
 		restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
 
 	ret2 = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite2, symbol_addr, target_hook);
@@ -467,13 +472,13 @@ static inline int bl_hook_do_execve_file(void)
 	if (!ret2)
 		restore_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	target_callsite = syscall_lookup("compat_sys_execve");
 	target_callsite2 = syscall_lookup("compat_sys_execveat");
 
-	ret = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: compat_sys_execve->__do_execve_file ret: %d \n", ret);
-	if (!ret)
+	ret_compat = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: compat_sys_execve->__do_execve_file ret: %d \n", ret_compat);
+	if (!ret_compat)
 		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
 
 	ret2 = arm64_branch_patch_trampolined_reusable(&trampoline, target_callsite2, symbol_addr, target_hook);
@@ -482,7 +487,7 @@ static inline int bl_hook_do_execve_file(void)
 		restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
 #endif
 
-	return ret;
+	return ret_native ? ret_native : ret_compat;
 }
 #endif
 
@@ -498,7 +503,8 @@ static inline int bl_hook_do_execve_file(void)
 
 static inline int bl_hook_do_execve_common(void)
 {
-	int ret;
+	int ret_native;
+	int ret_compat = 0;
 	uintptr_t symbol_addr;
 	uintptr_t target_callsite;
 	uintptr_t target_hook = 0x0;
@@ -515,25 +521,25 @@ static inline int bl_hook_do_execve_common(void)
 
 	// patch our hook handler first
 	if (!do_execve_common_type)
-		ret = ksu_self_patch_hook(ksu_do_execve_common_char, symbol_addr);
+		ret_native = ksu_self_patch_hook(ksu_do_execve_common_char, symbol_addr);
 	else
-		ret = ksu_self_patch_hook(ksu_do_execve_common_struct, symbol_addr);
-	if (ret)
-		return ret;
+		ret_native = ksu_self_patch_hook(ksu_do_execve_common_struct, symbol_addr);
+	if (ret_native)
+		return ret_native;
 
-	ret = patch_arm64_branches(target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: sys_execve->do_execve_common ret: %d \n", ret);
-	if (!ret)
+	ret_native = patch_arm64_branches(target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: sys_execve->do_execve_common ret: %d \n", ret_native);
+	if (!ret_native)
 		restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	target_callsite = syscall_lookup("compat_sys_execve");
-	ret = patch_arm64_branches(target_callsite, symbol_addr, target_hook);
-	pr_info("hook_site: compat_sys_execve->do_execve_common ret: %d \n", ret);
-	if (!ret)
+	ret_compat = patch_arm64_branches(target_callsite, symbol_addr, target_hook);
+	pr_info("hook_site: compat_sys_execve->do_execve_common ret: %d \n", ret_compat);
+	if (!ret_compat)
 		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
 #endif
-	return ret;
+	return ret_native ? ret_native : ret_compat;
 }
 #undef DO_EXECVE_TYPE_char
 #undef DO_EXECVE_TYPE_struct

@@ -80,9 +80,8 @@ static int do_report_event(void __user *arg)
 		static bool post_fs_data_lock = false;
 
 		// Reset for emulated soft reboot
-		services_started = false;
-		if (!post_fs_data_lock) {
-			post_fs_data_lock = true;
+		__atomic_store_n(&services_started, false, __ATOMIC_RELEASE);
+		if (!__atomic_exchange_n(&post_fs_data_lock, true, __ATOMIC_ACQ_REL)) {
 			pr_info("post-fs-data triggered\n");
 			on_post_fs_data();
 		}
@@ -90,8 +89,7 @@ static int do_report_event(void __user *arg)
 	}
 	case EVENT_BOOT_COMPLETED: {
 		static bool boot_complete_lock = false;
-		if (!boot_complete_lock) {
-			boot_complete_lock = true;
+		if (!__atomic_exchange_n(&boot_complete_lock, true, __ATOMIC_ACQ_REL)) {
 			pr_info("boot_complete triggered\n");
 			on_boot_completed();
 		}
@@ -103,11 +101,10 @@ static int do_report_event(void __user *arg)
 		break;
 	}
 	case EVENT_SERVICES: {
-		if (services_started) {
+		if (__atomic_exchange_n(&services_started, true, __ATOMIC_ACQ_REL)) {
 			pr_info("services already started, skipping\n");
 			return 0;
 		}
-		services_started = true;
 		pr_info("services triggered\n");
 		return 1;
 	}
@@ -158,7 +155,7 @@ static int do_new_get_allow_list_common(void __user *arg, bool allow)
 	}
 
 	if (cmd.count) {
-		arr = kmalloc(sizeof(int) * cmd.count, GFP_KERNEL);
+		arr = kvmalloc_array(cmd.count, sizeof(int), GFP_KERNEL);
 		if (!arr) {
 			return -ENOMEM;
 		}
@@ -183,9 +180,7 @@ static int do_new_get_allow_list_common(void __user *arg, bool allow)
 	}
 
 out:
-	if (arr) {
-		kfree(arr);
-	}
+	kvfree(arr);
 	return err;
 }
 
@@ -328,15 +323,18 @@ static int do_get_app_profile(void __user *arg)
 
 static int do_set_app_profile(void __user *arg)
 {
-	struct ksu_set_app_profile_cmd cmd;
+	struct ksu_set_app_profile_cmd *cmd __offstack_flags(sizeof(*cmd), GFP_KERNEL);
 	int ret;
 
-	if (copy_from_user(&cmd, arg, sizeof(cmd))) {
+	if (!cmd)
+		return -ENOMEM;
+
+	if (copy_from_user(cmd, arg, sizeof(*cmd))) {
 		pr_err("set_app_profile: copy_from_user failed\n");
 		return -EFAULT;
 	}
 
-	ret = ksu_set_app_profile(&cmd.profile);
+	ret = ksu_set_app_profile(&cmd->profile);
 	if (!ret) {
 		ksu_persistent_allow_list();
 	}
@@ -490,12 +488,12 @@ static int do_nuke_ext4_sysfs(void __user *arg)
 
 	ret = strncpy_from_user(mnt, (void __user *)cmd.arg, sizeof(mnt));
 	if (ret < 0) {
-		pr_err("nuke ext4 copy mnt failed: %ld\\n", ret);
+		pr_err("nuke ext4 copy mnt failed: %ld\n", ret);
 		return -EFAULT;   // 或者 return ret;
 	}
 
 	if (ret == sizeof(mnt)) {
-		pr_err("nuke ext4 mnt path too long\\n");
+		pr_err("nuke ext4 mnt path too long\n");
 		return -ENAMETOOLONG;
 	}
 
@@ -518,7 +516,6 @@ static int add_try_umount(void __user *arg)
 
 	switch (cmd.mode) {
 		case KSU_UMOUNT_WIPE: {
-			struct mount_entry *entry, *tmp;
 			down_write(&mount_list_lock);
 			list_for_each_entry_safe(entry, tmp, &mount_list, list) {
 				pr_info("wipe_umount_list: removing entry: %s\n", entry->umountable);
@@ -532,11 +529,11 @@ static int add_try_umount(void __user *arg)
 		}
 
 		case KSU_UMOUNT_ADD: {
-			long len = strncpy_from_user(buf, (const char __user *)cmd.arg, 256);
+			long len = strncpy_from_user(buf, (const char __user *)cmd.arg, sizeof(buf));
 			if (len <= 0)
-				return -EFAULT;	
-			
-			buf[sizeof(buf) - 1] = '\0';
+				return -EFAULT;
+			if (len >= (long)sizeof(buf))
+				return -ENAMETOOLONG;
 
 			new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
 			if (!new_entry)
@@ -562,12 +559,7 @@ static int add_try_umount(void __user *arg)
 				}
 			}
 
-			// now check flags and add
-			// this also serves as a null check
-			if (cmd.flags)
-				new_entry->flags = cmd.flags;
-			else
-				new_entry->flags = 0;
+			new_entry->flags = cmd.flags;
 
 			// debug
 			list_add(&new_entry->list, &mount_list);
@@ -579,11 +571,11 @@ static int add_try_umount(void __user *arg)
 
 		// this is just strcmp'd wipe anyway
 		case KSU_UMOUNT_DEL: {
-			long len = strncpy_from_user(buf, (const char __user *)cmd.arg, sizeof(buf) - 1);
+			long len = strncpy_from_user(buf, (const char __user *)cmd.arg, sizeof(buf));
 			if (len <= 0)
 				return -EFAULT;
-			
-			buf[sizeof(buf) - 1] = '\0';
+			if (len >= (long)sizeof(buf))
+				return -ENAMETOOLONG;
 
 			down_write(&mount_list_lock);
 			list_for_each_entry_safe(entry, tmp, &mount_list, list) {
@@ -614,7 +606,14 @@ static int add_try_umount(void __user *arg)
 			up_read(&mount_list_lock);
 
 			pr_info("cmd_add_try_umount: total_size: %zu\n", total_size);
-			
+#ifdef CONFIG_COMPAT
+			if (in_compat_syscall()) {
+				u32 compat_size = (u32)min_t(size_t, total_size, U32_MAX);
+				if (copy_to_user((u32 __user *)cmd.arg, &compat_size, sizeof(compat_size)))
+					return -EFAULT;
+				return 0;
+			}
+#endif
 			if (copy_to_user((size_t __user *)cmd.arg, &total_size, sizeof(total_size)))
 				return -EFAULT;
 
@@ -625,23 +624,32 @@ static int add_try_umount(void __user *arg)
 		// this way we dont need to redefine the ioctl defs.
 		// this also avoids us needing to kmalloc
 		// userspace have to send pointer to memory (malloc/alloca) or pointer to a VLA.
+		// callers may pass buffer capacity in cmd.flags to guard against TOCTOU growth.
 		case KSU_UMOUNT_GETLIST: {
 			if (!cmd.arg)
 				return -EFAULT;
 			
-			char *user_buf = (char *)cmd.arg;
+			char __user *user_buf = (char __user *)cmd.arg;
+			size_t cap = cmd.flags ? (size_t)cmd.flags : SIZE_MAX;
+			size_t written = 0;
 
 			down_read(&mount_list_lock);
 			list_for_each_entry(entry, &mount_list, list) {
+				size_t entry_len = strlen(entry->umountable) + 1;
+				if (entry_len > cap - written) {
+					up_read(&mount_list_lock);
+					return -ENOSPC;
+				}
 				pr_info("cmd_add_try_umount: entry: %s\n", entry->umountable);
 			
-				if (copy_to_user((char __user *)user_buf, entry->umountable, strlen(entry->umountable) + 1 )) {
+				if (copy_to_user(user_buf, entry->umountable, entry_len)) {
 					up_read(&mount_list_lock);
 					return -EFAULT;
 				}
 				
 				// walk it! +1 for null terminator
-				user_buf = user_buf + strlen(entry->umountable) + 1;
+				user_buf += entry_len;
+				written += entry_len;
 			}
 			up_read(&mount_list_lock);
 
@@ -796,7 +804,7 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
 	{ .cmd = KSU_IOCTL_GET_INFO, .name = "GET_INFO", .handler = do_get_info, .perm_check = always_allow },
 	{ .cmd = KSU_IOCTL_GET_INFO_LEGACY, .name = "GET_INFO_LEGACY", .handler = do_get_info_legacy, .perm_check = always_allow },
 	{ .cmd = KSU_IOCTL_REPORT_EVENT, .name = "REPORT_EVENT", .handler = do_report_event, .perm_check = only_root },
-	{ .cmd = KSU_IOCTL_SET_SEPOLICY, .name = "SET_SEPOLICY", .handler = do_set_sepolicy, .perm_check = only_root },
+	{ .cmd = KSU_IOCTL_SET_SEPOLICY, .name = "SET_SEPOLICY", .handler = do_set_sepolicy, .perm_check = require_load_policy_perm },
 	{ .cmd = KSU_IOCTL_CHECK_SAFEMODE, .name = "CHECK_SAFEMODE", .handler = do_check_safemode, .perm_check = always_allow },
 	{ .cmd = KSU_IOCTL_GET_ALLOW_LIST, .name = "GET_ALLOW_LIST", .handler = do_get_allow_list, .perm_check = manager_or_root },
 	{ .cmd = KSU_IOCTL_GET_DENY_LIST, .name = "GET_DENY_LIST", .handler = do_get_deny_list, .perm_check = manager_or_root },
@@ -854,5 +862,3 @@ void __init ksu_supercall_dump_commands(void)
 		pr_info("  %-24s = 0x%08x\n", ksu_ioctl_handlers[i].name, ksu_ioctl_handlers[i].cmd);
 	}
 }
-
-void ksu_supercall_cleanup_state(void) {}

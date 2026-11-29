@@ -29,45 +29,52 @@ void compat_system_property_read_callback(const void *pi,
 		void (*callback)(void *, const char *, const char *, uint32_t),
 		void *cookie)
 {
-	static typeof(compat_system_property_read_callback) *cb_fn;
-	static int (*read_fn)(const void *, char *, char *);
+	typedef void (*cb_fn_t)(const void *,
+			void (*)(void *, const char *, const char *, uint32_t),
+			void *);
+	typedef int (*read_fn_t)(const void *, char *, char *);
+
+	static cb_fn_t cb_fn;
+	static read_fn_t read_fn;
+	static int resolved; /* 0 = init, 1 = cb_fn, 2 = read_fn */
 
 #define PROP_VALUE_MAX 92
-#define PROP_NAME_MAX 32
+#define PROP_NAME_MAX 256
 	char value[PROP_VALUE_MAX];
 	char name[PROP_NAME_MAX];
-	int serial;
 
-	static void *label = &&bootstrap1;
-	goto *label;
+	int state = __atomic_load_n(&resolved, __ATOMIC_ACQUIRE);
+	if (state == 0) {
+		cb_fn_t f1 = (cb_fn_t)dlsym(RTLD_DEFAULT, "__system_property_read_callback");
+		if (f1) {
+			__atomic_store_n(&cb_fn, f1, __ATOMIC_RELEASE);
+			__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+			state = 1;
+		} else {
+			read_fn_t f2 = (read_fn_t)dlsym(RTLD_DEFAULT, "__system_property_read");
+			if (!f2)
+				__builtin_trap();
+			__atomic_store_n(&read_fn, f2, __ATOMIC_RELEASE);
+			__atomic_store_n(&resolved, 2, __ATOMIC_RELEASE);
+			state = 2;
+		}
+	}
 
-bootstrap1:
-	cb_fn = dlsym(RTLD_DEFAULT, "__system_property_read_callback");
-	if (!cb_fn)
-		goto bootstrap2;
+	if (state == 1) {
+		__atomic_load_n(&cb_fn, __ATOMIC_ACQUIRE)(pi, callback, cookie);
+		return;
+	}
 
-	label = &&fn1_ok;
-fn1_ok:
-	cb_fn(pi, callback, cookie);
-	return;
-
-bootstrap2:
-	read_fn = dlsym(RTLD_DEFAULT, "__system_property_read");
-	if (!read_fn)
-		__builtin_trap();
-
-	label = &&fn2_ok;
-fn2_ok:
 	if (!callback)
 		return;
 
 	value[0] = 0;
 	name[0] = 0;
-	serial = 0;
 
 	// NOTE: make sure to check for pi, it is *'d right after
+	// __system_property_read returns value length, not property serial; pass 0 for serial
 	if (!!pi)
-		serial = read_fn(pi, name, value);
+		(void)__atomic_load_n(&read_fn, __ATOMIC_ACQUIRE)(pi, name, value);
 
-	callback(cookie, name, value, (uint32_t)serial);
+	callback(cookie, name, value, 0);
 }

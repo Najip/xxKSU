@@ -1,4 +1,4 @@
-use anyhow::{Context, Ok, Result, bail, ensure};
+use anyhow::{Context, Ok, Result, ensure};
 use std::{
     ffi::CString,
     fs,
@@ -85,7 +85,8 @@ pub fn insmod(module: &Path, params: &[String]) -> Result<()> {
 pub fn mark_get(pid: i32) -> Result<()> {
     let result = ksucalls::mark_get(pid)?;
     if pid == 0 {
-        bail!("Please specify a pid to get its mark status");
+        println!("Total marked processes: {result}");
+        return Ok(());
     }
     println!(
         "Process {pid} mark status: {}",

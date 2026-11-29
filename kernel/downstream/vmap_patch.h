@@ -60,8 +60,19 @@ nodiscard static int patch_ro_slot_vmap(uintptr_t slot_ptr, uintptr_t new_ptr)
 	uintptr_t base = addr & PAGE_MASK;
 	uintptr_t offset = addr & ~PAGE_MASK;
 
-	struct page *page = phys_to_page(__pa(base));
-	if (!page)
+#if defined(__pa_symbol) && !defined(MODULE)
+	extern char _text[], _end[];
+	struct page *page = (base >= (uintptr_t)_text && base < (uintptr_t)_end)
+		? phys_to_page(__pa_symbol((void *)base))
+		: (is_vmalloc_addr((void *)base)
+			? vmalloc_to_page((void *)base)
+			: phys_to_page(__pa(base)));
+#else
+	struct page *page = is_vmalloc_addr((void *)base)
+		? vmalloc_to_page((void *)base)
+		: phys_to_page(__pa(base));
+#endif
+	if (!page || !pfn_valid(page_to_pfn(page)))
 		return -EFAULT;
 
 	void *writable_addr = vmap(&page, 1, VM_MAP, PAGE_KERNEL);
@@ -89,52 +100,52 @@ nodiscard static noinline int patch_ro_slot(uintptr_t slot_ptr, uintptr_t new_pt
 	return patch_ro_slot_vmap(slot_ptr, new_ptr);
 }
 
-#if 0 // check that the pointer points inside kernel text
-#define __is_kernel_text(addr) ({					\
-	extern char _stext[], _etext[];					\
-	!!(addr >= (uintptr_t)_stext && addr < (uintptr_t)_etext);	\
-})
-#define is_kernel_text(addr)	__is_kernel_text((uintptr_t)addr)
-#endif
-
 // WARNING!!! void * abuse ahead! (type-punning, pointer-hiding!)
 // for 4.19+ storage_ptr is actually syscall_fn_t *, which is just long * so we can consider this void **
 // for 4.19- storage_ptr is actually void **
 // target_table is void *target_table[];
 static noinline void replace_syscall(void *storage_ptr, unsigned long syscall_nr, void *hook_fnptr, void *target_table)
 {
+	if (!target_table || !storage_ptr || !hook_fnptr)
+		return;
+
 	uintptr_t *table = (uintptr_t *)target_table;
 	uintptr_t *slot = &table[syscall_nr];
 	uintptr_t sc_addr = table[syscall_nr];
 
-	if (!slot || !sc_addr)
+	if (!sc_addr || sc_addr == (uintptr_t)hook_fnptr)
 		return;
 
 	extern char _stext[], _etext[];
 	if (!(sc_addr >= (uintptr_t)_stext && sc_addr < (uintptr_t)_etext)) {
-		pr_info("%s: syscall #%d at 0x%lx NOT pointing to kernel text!\n", __func__, syscall_nr, sc_addr);
+		pr_info("%s: syscall #%lu at 0x%lx NOT pointing to kernel text!\n", __func__, syscall_nr, (unsigned long)sc_addr);
 		return;
 	}
 
 	// save address to storage for restoration
 	*(volatile void **)storage_ptr = (void *)sc_addr;
 
-	pr_info("%s: hooking syscall: #%d slot: 0x%lx addr: 0x%lx\n", __func__, syscall_nr, (uintptr_t)slot, (uintptr_t)sc_addr);
+	pr_info("%s: hooking syscall: #%lu slot: 0x%lx addr: 0x%lx\n", __func__, syscall_nr, (unsigned long)(uintptr_t)slot, (unsigned long)sc_addr);
 
 	int ret = patch_ro_slot((uintptr_t)slot, (uintptr_t)hook_fnptr);
-	if (ret)
-		pr_info("patch_ro_slot: *(uintptr_t *)0x%lx = 0x%lx; ret: %d\n", slot, hook_fnptr, ret);
+	if (ret) {
+		pr_info("patch_ro_slot: *(uintptr_t *)0x%lx = 0x%lx; ret: %d\n", (unsigned long)(uintptr_t)slot, (unsigned long)(uintptr_t)hook_fnptr, ret);
+		*(volatile void **)storage_ptr = nullptr;
+	}
 
 	return;
 }
 
 static noinline void restore_syscall(void *storage_ptr, unsigned long syscall_nr, void *hook_fnptr, void *target_table)
 {
+	if (!target_table || !storage_ptr || !hook_fnptr)
+		return;
+
 	uintptr_t *table = (uintptr_t *)target_table;
 	uintptr_t *slot = &table[syscall_nr];
 	uintptr_t sc_addr = table[syscall_nr];
 
-	if (!slot || !sc_addr)
+	if (!sc_addr)
 		return;
 
 	/*
@@ -153,18 +164,20 @@ static noinline void restore_syscall(void *storage_ptr, unsigned long syscall_nr
 	if (copy_from_kernel_nofault((void *)&dummy, *(void **)storage_ptr, sizeof(long)))
 		return;
 
-	pr_info("%s: restore syscall: #%d slot: 0x%lx addr: 0x%lx\n", __func__, syscall_nr, (uintptr_t)slot, (uintptr_t)sc_addr);
+	pr_info("%s: restore syscall: #%lu slot: 0x%lx addr: 0x%lx\n", __func__, syscall_nr, (unsigned long)(uintptr_t)slot, (unsigned long)sc_addr);
 
 	if (*slot != (uintptr_t)hook_fnptr) {
 		pr_info("%s: syscall is not ours!\n", __func__);
 		return;
 	}
 
-	pr_info("%s: syscall is ours! sc_addr: 0x%lx hook: 0x%lx\n", __func__, (uintptr_t)sc_addr, (uintptr_t)hook_fnptr);
+	pr_info("%s: syscall is ours! sc_addr: 0x%lx hook: 0x%lx\n", __func__, (unsigned long)sc_addr, (unsigned long)(uintptr_t)hook_fnptr);
 
 	int ret = patch_ro_slot((uintptr_t)slot, (uintptr_t)*(void **)storage_ptr);
-	if (ret)
-		pr_info("patch_ro_slot: *(uintptr_t *)0x%lx = 0x%lx; ret: %d\n", slot, (uintptr_t)*(void **)storage_ptr, ret);
+	if (ret) {
+		pr_info("patch_ro_slot: *(uintptr_t *)0x%lx = 0x%lx; ret: %d\n", (unsigned long)(uintptr_t)slot, (unsigned long)(uintptr_t)*(void **)storage_ptr, ret);
+		return;
+	}
 
 	// reset storage variable
 	*(volatile void **)storage_ptr = nullptr;

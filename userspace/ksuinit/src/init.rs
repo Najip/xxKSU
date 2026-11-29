@@ -44,25 +44,26 @@ fn prepare_mount() -> AutoUmount {
     AutoUmount { mountpoints }
 }
 
-fn setup_kmsg() {
+fn setup_kmsg() -> bool {
     const KMSG: &str = "/dev/kmsg";
-    let device = match access(KMSG, Access::EXISTS) {
-        Ok(_) => KMSG,
+    let (device, created_tmp) = match access(KMSG, Access::EXISTS) {
+        Ok(_) => (KMSG, false),
         Err(_) => {
             // try to create it
-            mknodat(
+            let ok = mknodat(
                 CWD,
                 "/kmsg",
                 FileType::CharacterDevice,
                 0o666.into(),
                 makedev(1, 11),
             )
-            .ok();
-            "/kmsg"
+            .is_ok();
+            ("/kmsg", ok)
         }
     };
 
     let _ = kernlog::init_with_device(device);
+    created_tmp
 }
 
 fn unlimit_kmsg() {
@@ -77,7 +78,7 @@ fn unlimit_kmsg() {
 
 pub fn init() -> Result<()> {
     // Setup kernel log first
-    setup_kmsg();
+    let created_kmsg = setup_kmsg();
 
     log::info!("Hello, KernelSU!");
 
@@ -106,6 +107,9 @@ pub fn init() -> Result<()> {
 
     log::info!("init is {}", real_init);
     symlink(real_init, "/init")?;
+    if created_kmsg {
+        let _ = unlink("/kmsg");
+    }
 
     Ok(())
 }
@@ -113,8 +117,11 @@ pub fn init() -> Result<()> {
 fn load_module_from_path(path: &str) -> Result<()> {
     anyhow::ensure!(rustix::process::getpid().is_init(), "Invalid process");
     let buffer = std::fs::read(path).with_context(|| format!("Cannot read file {}", path))?;
-    let params = std::fs::read("/ksu_config").unwrap_or_default();
-    let params = unsafe { CString::from_vec_unchecked(params) };
+    let mut params = std::fs::read("/ksu_config").unwrap_or_default();
+    if let Some(nul_pos) = params.iter().position(|&b| b == 0) {
+        params.truncate(nul_pos);
+    }
+    let params = CString::new(params)?;
     log::info!("load kernelsu with params {params:?}");
     ksuinit::load_module(&buffer, &params)
 }

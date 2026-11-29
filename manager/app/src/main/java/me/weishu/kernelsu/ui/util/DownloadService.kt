@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -191,48 +192,80 @@ class DownloadService : Service() {
                         val total = body.contentLength()
 
                         ensureActive()
-                        val values = ContentValues().apply {
-                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                            put(MediaStore.Downloads.MIME_TYPE, resolveDownloadMimeType(fileName, mimeType))
-                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                            put(MediaStore.Downloads.IS_PENDING, 1)
-                        }
-                        val downloadUri = contentResolver.insert(
-                            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                            values
-                        ) ?: throw IOException("Failed to create download")
-                        pendingUri = downloadUri
-                        displayName = downloadUri.getFileName(this@DownloadService) ?: fileName
-
-                        val output = contentResolver.openOutputStream(downloadUri)
-                            ?: throw IOException("Failed to open download")
-                        output.use { fos ->
-                            val buf = ByteArray(8 * 1024)
-                            var soFar = 0L
-                            val progress = ProgressReporter(id, displayName, total)
-                            val source = body.byteStream()
-
-                            while (true) {
-                                ensureActive()
-                                val read = source.read(buf)
-                                if (read == -1) break
-                                fos.write(buf, 0, read)
-                                soFar += read
-                                progress.report(soFar)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                put(MediaStore.Downloads.MIME_TYPE, resolveDownloadMimeType(fileName, mimeType))
+                                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                                put(MediaStore.Downloads.IS_PENDING, 1)
                             }
-                            fos.flush()
+                            val downloadUri = contentResolver.insert(
+                                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                                values
+                            ) ?: throw IOException("Failed to create download")
+                            pendingUri = downloadUri
+                            displayName = downloadUri.getFileName(this@DownloadService) ?: fileName
+
+                            val output = contentResolver.openOutputStream(downloadUri)
+                                ?: throw IOException("Failed to open download")
+                            output.use { fos ->
+                                val buf = ByteArray(8 * 1024)
+                                var soFar = 0L
+                                val progress = ProgressReporter(id, displayName, total)
+                                val source = body.byteStream()
+
+                                while (true) {
+                                    ensureActive()
+                                    val read = source.read(buf)
+                                    if (read == -1) break
+                                    fos.write(buf, 0, read)
+                                    soFar += read
+                                    progress.report(soFar)
+                                }
+                                fos.flush()
+                            }
+                            downloadUri
+                        } else {
+                            val safeName = File(fileName).name.ifEmpty { "download.bin" }
+                            val dir = File(cacheDir, "downloads").apply { mkdirs() }
+                            val targetFile = File(dir, safeName)
+                            displayName = safeName
+                            val fileUri = FileProvider.getUriForFile(
+                                this@DownloadService,
+                                "${packageName}.fileprovider",
+                                targetFile
+                            )
+                            pendingUri = Uri.fromFile(targetFile)
+                            targetFile.outputStream().use { fos ->
+                                val buf = ByteArray(8 * 1024)
+                                var soFar = 0L
+                                val progress = ProgressReporter(id, displayName, total)
+                                val source = body.byteStream()
+
+                                while (true) {
+                                    ensureActive()
+                                    val read = source.read(buf)
+                                    if (read == -1) break
+                                    fos.write(buf, 0, read)
+                                    soFar += read
+                                    progress.report(soFar)
+                                }
+                                fos.flush()
+                            }
+                            fileUri
                         }
-                        downloadUri
                     }
 
                     ensureActive()
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.IS_PENDING, 0)
+                        }
+                        if (contentResolver.update(published, values, null, null) != 1) {
+                            throw IOException("Failed to publish download")
+                        }
+                        displayName = published.getFileName(this@DownloadService) ?: displayName
                     }
-                    if (contentResolver.update(published, values, null, null) != 1) {
-                        throw IOException("Failed to publish download")
-                    }
-                    displayName = published.getFileName(this@DownloadService) ?: displayName
                     published
                 }
                 ensureActive()
@@ -329,7 +362,16 @@ class DownloadService : Service() {
     private fun deleteDownload(uri: Uri) {
         runCatching {
             if (uri.scheme == "file") {
-                uri.path?.let { RegistryDownloadStore.delete(registryStoreRoot(), File(it)) }
+                uri.path?.let { path ->
+                    val file = File(path)
+                    if (!RegistryDownloadStore.delete(registryStoreRoot(), file)) {
+                        val legacyRoot = File(cacheDir, "downloads").canonicalFile
+                        val canonical = file.canonicalFile
+                        if (canonical.path.startsWith(legacyRoot.path + File.separator)) {
+                            canonical.delete()
+                        }
+                    }
+                }
                 return@runCatching
             }
             contentResolver.delete(uri, null, null)

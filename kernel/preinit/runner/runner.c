@@ -427,11 +427,11 @@ static int flush_lookup(const struct module_ctx *m, const char *path, int drv, u
         .flags = 0,
     };
     uint32_t i;
-    /* sys_ioctl returns -errno directly, otherwise the number found */
+    /* small_rt_use_errno maps negative syscall returns to -1 + errno */
     int ret = sys_ioctl(drv, KSU_IOCTL_LOOKUP_SYMBOLS, (unsigned long)&cmd);
 
     if (ret < 0) {
-        klog("[%s] insmod %s: symbol lookup failed: %d", m->id, path, -ret);
+        klog("[%s] insmod %s: symbol lookup failed: %d", m->id, path, errno);
         return -1;
     }
     for (i = 0; i < *n; i++) {

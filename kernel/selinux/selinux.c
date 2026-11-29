@@ -196,7 +196,9 @@ static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fa
 	if (__security_secid_to_secctx(tsec->sid, &ctx)) {
 		return false;
 	}
-	result = strncmp(fallback_context, ctx.context, ctx.len) == 0;
+	size_t flen = strlen(fallback_context);
+	result = (ctx.len == flen || (ctx.len == flen + 1 && ctx.context[flen] == '\0')) &&
+		 !memcmp(fallback_context, ctx.context, flen);
 	__security_release_secctx(&ctx);
 	return result;
 }
@@ -225,6 +227,56 @@ bool is_adbd(const struct cred *cred)
 {
 	return is_sid_match(cred, cached_adbd_sid, ADBD_CONTEXT);
 }
+
+static inline u32 ksu_current_sid(void)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+	const struct task_security_struct *tsec = selinux_cred(current_cred());
+#else
+	const struct cred_security_struct *tsec = selinux_cred(current_cred());
+#endif
+	return tsec ? tsec->sid : 0;
+}
+
+#define AVC_HAS_PERM_LEGACY u32, u32, u16, u32, struct common_audit_data *
+#define AVC_HAS_PERM_STATE struct selinux_state *, u32, u32, u16, u32, struct common_audit_data *
+
+static int ksu_avc_load_policy_legacy(u32 ssid)
+{
+	return ((int (*)(AVC_HAS_PERM_LEGACY))(void *)avc_has_perm)(
+		ssid, SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__LOAD_POLICY, nullptr);
+}
+
+#ifdef KSU_COMPAT_USE_SELINUX_STATE
+static int ksu_avc_load_policy_state(u32 ssid)
+{
+	return ((int (*)(AVC_HAS_PERM_STATE))(void *)avc_has_perm)(
+		&selinux_state, ssid, SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__LOAD_POLICY, nullptr);
+}
+#endif
+
+bool ksu_require_load_policy_perm(void)
+{
+	if (current_uid().val != 0)
+		return false;
+
+	u32 sid = ksu_current_sid();
+	if (!sid)
+		return false;
+
+#ifdef KSU_COMPAT_USE_SELINUX_STATE
+	int ret = _Generic((avc_has_perm),
+		int (*)(AVC_HAS_PERM_STATE): ksu_avc_load_policy_state,
+		default: ksu_avc_load_policy_legacy
+	)(sid);
+#else
+	int ret = ksu_avc_load_policy_legacy(sid);
+#endif
+	return ret == 0;
+}
+
+#undef AVC_HAS_PERM_LEGACY
+#undef AVC_HAS_PERM_STATE
 
 void escape_to_root_for_adb_root(void)
 {

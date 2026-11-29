@@ -167,7 +167,7 @@ pub fn get_zip_uncompressed_size(zip_path: &str) -> Result<u64> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
     let mut total: u64 = 0;
     for i in 0..zip.len() {
-        total += zip.by_index(i)?.size();
+        total = total.saturating_add(zip.by_index_raw(i)?.size());
     }
     Ok(total)
 }
@@ -247,8 +247,17 @@ pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Resul
 
     if let Some(libadbroot) = libadbroot {
         ensure_dir_exists(defs::LIBRARY_DIR)?;
-        let _ = std::fs::remove_file(defs::LIBADBROOT_PATH);
-        let _ = std::fs::copy(libadbroot, defs::LIBADBROOT_PATH);
+        let tmp_path = format!("{}.tmp", defs::LIBADBROOT_PATH);
+        std::fs::copy(&libadbroot, &tmp_path).with_context(|| {
+            format!(
+                "Failed to copy {} -> {tmp_path}",
+                libadbroot.display()
+            )
+        })?;
+        std::fs::rename(&tmp_path, defs::LIBADBROOT_PATH).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to install {}", defs::LIBADBROOT_PATH)
+        })?;
     }
 
     if let Some(data_path) = data_path {
@@ -282,13 +291,6 @@ pub fn uninstall(package_name: &str) -> Result<()> {
         module::uninstall_all_modules()?;
         module::prune_modules()?;
     }
-    println!("- Removing directories..");
-    std::fs::remove_dir_all(defs::WORKING_DIR).ok();
-    std::fs::remove_file(defs::DAEMON_PATH).ok();
-    std::fs::remove_dir_all(defs::MODULE_DIR).ok();
-    std::fs::remove_dir_all(defs::PREINIT_DIR_VOLD).ok();
-    std::fs::remove_dir_all(defs::PREINIT_DIR_WATCHDOG).ok();
-    std::fs::remove_dir_all(defs::PREINIT_DIR_DEFAULT).ok();
     println!("- Restore boot image..");
     boot_patch::restore(BootRestoreArgs {
         boot: None,
@@ -296,6 +298,13 @@ pub fn uninstall(package_name: &str) -> Result<()> {
         out: None,
         out_name: None,
     })?;
+    println!("- Removing directories..");
+    std::fs::remove_dir_all(defs::WORKING_DIR).ok();
+    std::fs::remove_file(defs::DAEMON_PATH).ok();
+    std::fs::remove_dir_all(defs::MODULE_DIR).ok();
+    std::fs::remove_dir_all(defs::PREINIT_DIR_VOLD).ok();
+    std::fs::remove_dir_all(defs::PREINIT_DIR_WATCHDOG).ok();
+    std::fs::remove_dir_all(defs::PREINIT_DIR_DEFAULT).ok();
     println!("- Uninstall KernelSU manager..");
     Command::new("pm")
         .args(["uninstall", package_name])
@@ -349,7 +358,7 @@ fn create_daemon_impl<F: FnOnce() -> Result<()>>(
             loop {
                 if libc::waitpid(pid, &raw mut status, 0) < 0 {
                     if *libc::__errno() != libc::EINTR {
-                        libc::_exit(1);
+                        bail!("waitpid error {}", std::io::Error::last_os_error());
                     }
                 } else {
                     break;

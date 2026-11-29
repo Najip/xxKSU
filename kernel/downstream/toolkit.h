@@ -10,7 +10,6 @@
  * published by the Free Software Foundation.
  *
  */
-#pragma once
 #ifndef __KSU_H_TOOLKIT
 #define __KSU_H_TOOLKIT
 
@@ -27,14 +26,23 @@
 static uint32_t ksuver_override = 0;
 static uint32_t ksuflags_override = 0;
 
+static inline int toolkit_write_reply(void __user *u_arg)
+{
+#ifdef CONFIG_COMPAT
+	if (is_compat_task()) {
+		compat_uptr_t c_reply = (compat_uptr_t)(uintptr_t)u_arg;
+		return !!copy_to_user(u_arg, &c_reply, sizeof(c_reply));
+	}
+#endif
+	uintptr_t reply = (uintptr_t)u_arg;
+	return !!copy_to_user(u_arg, &reply, sizeof(reply));
+}
+
 static inline int toolkit_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
 {
 	// only root is allowed for these commands
 	if (!!current_uid().val)
 		return 0;
-	
-	// extensions
-	uint64_t reply = (uint64_t)*(void **)arg;
 
 	if (magic2 == CHANGE_MANAGER_UID)
 		goto change_manager_uid;
@@ -64,27 +72,27 @@ change_manager_uid:
 	if (cmd != ksu_get_manager_appid())
 		return 0;
 	
-	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
+	return toolkit_write_reply(*arg);
 
 get_sulog_dump_v2:
 	if (!!send_sulog_dump(*arg))
 		return 0;
 
-	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
+	return toolkit_write_reply(*arg);
 
 change_ksuver:
 	pr_info("toolkit: ksu_change_ksuver to: %d\n", cmd);
 	ksuver_override = cmd;
 
-	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
+	return toolkit_write_reply(*arg);
 
 // WARNING!!! triple ptr zone! ***
 // https://wiki.c2.com/?ThreeStarProgrammer
 // https://github.com/backslashxx/ksu_toolkit/pull/1
 change_spoof_uname:
 { // scope ++
-	char release_buf[65];
-	char version_buf[65];
+	char release_buf[65] = { 0 };
+	char version_buf[65] = { 0 };
 	static char original_release_buf[65] = {0};
 	static char original_version_buf[65] = {0};
 
@@ -92,62 +100,75 @@ change_spoof_uname:
 	void ***ppptr = (void ***)(uintptr_t)arg;
 
 	// user pointer storage
-	// init this as zero so this works on 32-on-64 compat (LE)
-	uint64_t u_pptr = 0;
-	uint64_t u_ptr = 0;
+	uintptr_t u_pptr = 0;
+	uintptr_t u_ptr = 0;
 
 	pr_info("toolkit: ppptr: 0x%lx \n", (uintptr_t)ppptr);
 
 	// arg here is ***, dereference to pull out **
-	if (copy_from_user(&u_pptr, (void __user *)*ppptr, sizeof(u_pptr)))
-		return 0;
+#ifdef CONFIG_COMPAT
+	if (is_compat_task()) {
+		compat_uptr_t c_pptr = 0;
+		compat_uptr_t c_ptr = 0;
+		if (copy_from_user(&c_pptr, (void __user *)*ppptr, sizeof(c_pptr)))
+			return 0;
+		u_pptr = (uintptr_t)c_pptr;
+		pr_info("toolkit: u_pptr: 0x%lx \n", (unsigned long)u_pptr);
+		if (copy_from_user(&c_ptr, (void __user *)u_pptr, sizeof(c_ptr)))
+			return 0;
+		u_ptr = (uintptr_t)c_ptr;
+	} else
+#endif
+	{
+		if (copy_from_user(&u_pptr, (void __user *)*ppptr, sizeof(u_pptr)))
+			return 0;
 
-	pr_info("toolkit: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
+		pr_info("toolkit: u_pptr: 0x%lx \n", (unsigned long)u_pptr);
 
-	// now we got the __user **
-	// we cannot dereference this as this is __user
-	// we just do another copy_from_user to get it
-	if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
-		return 0;
+		// now we got the __user **
+		// we cannot dereference this as this is __user
+		// we just do another copy_from_user to get it
+		if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
+			return 0;
+	}
 
-	pr_info("toolkit: u_ptr: 0x%lx \n", (uintptr_t)u_ptr);
+	pr_info("toolkit: u_ptr: 0x%lx \n", (unsigned long)u_ptr);
 
 	// for release
-	if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
+	long rel_len = strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf));
+	if (rel_len < 0 || rel_len >= (long)sizeof(release_buf))
 		return 0;
+	release_buf[rel_len] = '\0';
 
 	// for version
-	if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1), sizeof(version_buf)) < 0)
+	if (strncpy_from_user(version_buf, (char __user *)(u_ptr + (size_t)rel_len + 1), sizeof(version_buf)) < 0)
 		return 0;
+	version_buf[sizeof(version_buf) - 1] = '\0';
 
-	release_buf[sizeof(release_buf) - 1] = '\0'; 
-	version_buf[sizeof(version_buf) - 1] = '\0'; 
+	constexpr char d[] = "default";
 
+	down_write(&uts_sem);
+	struct new_utsname *u = utsname();
 	if (original_release_buf[0] == '\0') {
-		struct new_utsname *u_curr = utsname();
 		// we save current version as the original before modifying
-		strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
-		strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
+		strscpy(original_release_buf, u->release, sizeof(original_release_buf));
+		strscpy(original_version_buf, u->version, sizeof(original_version_buf));
 		pr_info("toolkit: original uname saved: %s %s\n", original_release_buf, original_version_buf);
 	}
 
-	constexpr char d[] = "default";
 	if (!memcmp_inline(release_buf, d, sizeof(d)))
 		memcpy(release_buf, original_release_buf, sizeof(release_buf));
 	if (!memcmp_inline(version_buf, d, sizeof(d)))
 		memcpy(version_buf, original_version_buf, sizeof(version_buf));
 
-	pr_info("toolkit: spoofing kernel to: %s - %s\n", release_buf, version_buf);
-
-	struct new_utsname *u = utsname();
-
-	down_write(&uts_sem);
 	strscpy(u->release, release_buf, sizeof(u->release));
 	strscpy(u->version, version_buf, sizeof(u->version));
 	up_write(&uts_sem);
 
+	pr_info("toolkit: spoofing kernel to: %s - %s\n", release_buf, version_buf);
+
 	// we write our confirmation on **
-	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
+	return toolkit_write_reply(*arg);
 	
 } // scope --
 
@@ -155,7 +176,7 @@ change_ksuflags:
 	pr_info("toolkit: ksu_change_ksuflags to: %d\n", cmd);
 	ksuflags_override = cmd;
 
-	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));
+	return toolkit_write_reply(*arg);
 }
 
 #endif // __KSU_H_TOOLKIT

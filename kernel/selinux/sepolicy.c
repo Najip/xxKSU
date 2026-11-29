@@ -204,13 +204,10 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 			if (db->te_avtab.nel > 0)
 				db->te_avtab.nel--;
 
-			if ((n->key.specified & AVTAB_XPERMS) && n->datum.u.xperms) {
-				shrink_size += sizeof(u8) + sizeof(u8) + sizeof(u32) * ARRAY_SIZE(n->datum.u.xperms->perms.p);
-			}
 			if (n->key.specified & AVTAB_XPERMS)
 				// specified and driver are u8, perms.p holds 8 u32s
 				shrink_size += sizeof(n->datum.u.xperms->specified) + sizeof(n->datum.u.xperms->driver) + sizeof(n->datum.u.xperms->perms.p);
-			else 
+			else
 				// data is u32
 				shrink_size += sizeof(n->datum.u.data);
 			n->next = NULL;
@@ -471,13 +468,19 @@ static bool add_xperm_rule(struct policydb *db, const char *s, const char *t, co
 		}
 	}
 
-	u16 low, high;
+	u16 low = 0, high = 0;
 
 	if (range) {
 		if (strchr(range, '-')) {
-			sscanf(range, "%hx-%hx", &low, &high);
+			if (sscanf(range, "%hx-%hx", &low, &high) != 2 || low > high) {
+				pr_warn("invalid xperm range: %s\n", range);
+				return false;
+			}
 		} else {
-			sscanf(range, "%hx", &low);
+			if (sscanf(range, "%hx", &low) != 1) {
+				pr_warn("invalid xperm value: %s\n", range);
+				return false;
+			}
 			high = low;
 		}
 	} else {
@@ -630,23 +633,30 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 			pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
 			goto out;
 		}
-		new_key = (struct filename_trans_key *)kzalloc(sizeof(*new_key), GFP_KERNEL);
-		if (!new_key) {
-			pr_err("add_filename_trans: alloc filename_trans_key failed\n");
-			goto free_trans;
-		}
-		*new_key = key;
-		new_key->name = kstrdup(key.name, GFP_KERNEL);
-		if (!new_key->name) {
-			pr_err("add_filename_trans: kstrdup name failed\n");
-			goto free_key;
-		}
-		trans->next = last;
 		trans->otype = def->value;
-		rc = hashtab_insert(&db->filename_trans, new_key, trans, filenametr_key_params);
-		if (rc) {
-			pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
-			goto free_name;
+		if (last) {
+			last->next = trans;
+		} else {
+			new_key = (struct filename_trans_key *)kzalloc(sizeof(*new_key), GFP_KERNEL);
+			if (!new_key) {
+				pr_err("add_filename_trans: alloc filename_trans_key failed\n");
+				goto free_trans;
+			}
+			*new_key = key;
+			new_key->name = kstrdup(key.name, GFP_KERNEL);
+			if (!new_key->name) {
+				pr_err("add_filename_trans: kstrdup name failed\n");
+				goto free_key;
+			}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+			rc = hashtab_insert(&db->filename_trans, new_key, trans, filenametr_key_params);
+#else
+			rc = hashtab_insert(&db->filename_trans, new_key, trans);
+#endif
+			if (rc) {
+				pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
+				goto free_name;
+			}
 		}
 	}
 
@@ -655,7 +665,8 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 #else // < 5.7.0, has no filename_trans_key, but struct filename_trans
 
 	struct filename_trans *new_key = NULL;
-	struct filename_trans key;
+	struct filename_trans key = {};
+	key.stype = src->value;
 	key.ttype = tgt->value;
 	key.tclass = cls->value;
 	key.name = (char *)o;
@@ -684,9 +695,11 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 			pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
 			goto free_name;
 		}
+	} else {
+		trans->otype = def->value;
 	}
 
-	return ebitmap_set_bit(&db->filename_trans_ttypes, src->value - 1, 1) == 0;
+	return ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1) == 0;
 #endif
 
 free_name:
@@ -704,26 +717,27 @@ static bool add_genfscon(struct policydb *db, const char *fs_name, const char *p
 	return false;
 }
 
-// https://github.com/torvalds/linux/commit/590b9d576caec6b4c46bba49ed36223a399c3fc5#diff-cc9aa90e094e6e0f47bd7300db4f33cf4366b98b55d8753744f31eb69c691016R844-R845
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-#define ksu_kvrealloc(p, new_size, _old_size) kvrealloc(p, new_size, GFP_KERNEL)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
-// https://cs.android.com/android/_/android/kernel/common/+/f5f3e54f811679761c33526e695bd296190faade
-// Some 5.10 kernel don't have this backport, so copy one.
-static void *ksu_kvrealloc_compat(const void *p, size_t oldsize, size_t newsize, gfp_t flags)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
+// Allocate a new grown buffer without freeing oldp so multi-array growth can roll back cleanly.
+static void *ksu_kvdup_grow(const void *oldp, size_t oldsize, size_t newsize)
 {
-	void *newp;
-
-	if (oldsize >= newsize)
-		return (void *)p;
-	newp = kvmalloc(newsize, flags);
+	void *newp = kvmalloc(newsize, GFP_KERNEL);
 	if (!newp)
 		return NULL;
-	memcpy(newp, p, oldsize);
-	kvfree(p);
+	if (oldp && oldsize)
+		memcpy(newp, oldp, oldsize);
 	return newp;
 }
-#define ksu_kvrealloc(p, new_size, old_size) ksu_kvrealloc_compat(p, old_size, new_size, GFP_KERNEL)
+#elif defined(CONFIG_IS_HW_HISI)
+static void *ksu_kdup_grow(const void *oldp, size_t oldsize, size_t newsize)
+{
+	void *newp = kmalloc(newsize, GFP_KERNEL);
+	if (!newp)
+		return NULL;
+	if (oldp && oldsize)
+		memcpy(newp, oldp, oldsize);
+	return newp;
+}
 #endif
 
 static bool add_type(struct policydb *db, const char *type_name, bool attr)
@@ -735,7 +749,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 		return true;
 	}
 
-	u32 value = ++db->p_types.nprim;
+	u32 value = db->p_types.nprim + 1;
 	type = (struct type_datum *)kzalloc(sizeof(struct type_datum),
 					    GFP_KERNEL);
 	if (!type) {
@@ -750,51 +764,60 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	char *key = kstrdup(type_name, GFP_KERNEL);
 	if (!key) {
 		pr_err("add_type: alloc key failed.\n");
-		return false;
-	}
-
-	if (symtab_insert(&db->p_types, key, type)) {
-		pr_err("add_type: insert symtab failed.\n");
+		kfree(type);
 		return false;
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) || defined(KSU_TYPE_VAL_TO_STRUCT)
 	struct ebitmap *new_type_attr_map_array =
-		ksu_kvrealloc(db->type_attr_map_array,
-			    value * sizeof(struct ebitmap),
-			    (value - 1) * sizeof(struct ebitmap));
-
+		ksu_kvdup_grow(db->type_attr_map_array,
+			       (value - 1) * sizeof(struct ebitmap),
+			       value * sizeof(struct ebitmap));
 	if (!new_type_attr_map_array) {
 		pr_err("add_type: alloc type_attr_map_array failed\n");
-		return false;
+		goto err_free_key_type;
 	}
 
 	struct type_datum **new_type_val_to_struct =
-		ksu_kvrealloc(db->type_val_to_struct,
-			    sizeof(*db->type_val_to_struct) * value,
-			    sizeof(*db->type_val_to_struct) * (value - 1));
-
+		ksu_kvdup_grow(db->type_val_to_struct,
+			       sizeof(*db->type_val_to_struct) * (value - 1),
+			       sizeof(*db->type_val_to_struct) * value);
 	if (!new_type_val_to_struct) {
 		pr_err("add_type: alloc type_val_to_struct failed\n");
-		return false;
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
 	char **new_val_to_name_types =
-		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
-			    sizeof(char *) * value,
-			    sizeof(char *) * (value - 1));
+		ksu_kvdup_grow(db->sym_val_to_name[SYM_TYPES],
+			       sizeof(char *) * (value - 1),
+			       sizeof(char *) * value);
 	if (!new_val_to_name_types) {
 		pr_err("add_type: alloc val_to_name failed\n");
-		return false;
+		kvfree(new_type_val_to_struct);
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
+	if (symtab_insert(&db->p_types, key, type)) {
+		pr_err("add_type: insert symtab failed.\n");
+		kvfree(new_val_to_name_types);
+		kvfree(new_type_val_to_struct);
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
+	}
+
+	db->p_types.nprim = value;
+	kvfree(db->type_attr_map_array);
 	db->type_attr_map_array = new_type_attr_map_array;
 	ebitmap_init(&db->type_attr_map_array[value - 1]);
 	ebitmap_set_bit(&db->type_attr_map_array[value - 1], value - 1, 1);
 
+	kvfree(db->type_val_to_struct);
 	db->type_val_to_struct = new_type_val_to_struct;
 	db->type_val_to_struct[value - 1] = type;
 
+	kvfree(db->sym_val_to_name[SYM_TYPES]);
 	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
 	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
 
@@ -808,41 +831,54 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 
 #elif defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
 	struct ebitmap *new_type_attr_map_array =
-		ksu_kvrealloc(db->type_attr_map_array,
-			    value * sizeof(struct ebitmap),
-			    (value - 1) * sizeof(struct ebitmap));
-
+		ksu_kvdup_grow(db->type_attr_map_array,
+			       (value - 1) * sizeof(struct ebitmap),
+			       value * sizeof(struct ebitmap));
 	if (!new_type_attr_map_array) {
 		pr_err("add_type: alloc type_attr_map_array failed\n");
-		return false;
+		goto err_free_key_type;
 	}
 
 	struct type_datum **new_type_val_to_struct =
-		ksu_kvrealloc(db->type_val_to_struct_array,
-			    sizeof(*db->type_val_to_struct_array) * value,
-			    sizeof(*db->type_val_to_struct_array) * (value - 1));
-
+		ksu_kvdup_grow(db->type_val_to_struct_array,
+			       sizeof(*db->type_val_to_struct_array) * (value - 1),
+			       sizeof(*db->type_val_to_struct_array) * value);
 	if (!new_type_val_to_struct) {
 		pr_err("add_type: alloc type_val_to_struct failed\n");
-		return false;
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
 	char **new_val_to_name_types =
-		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
-			    sizeof(char *) * value,
-			    sizeof(char *) * (value - 1));
+		ksu_kvdup_grow(db->sym_val_to_name[SYM_TYPES],
+			       sizeof(char *) * (value - 1),
+			       sizeof(char *) * value);
 	if (!new_val_to_name_types) {
 		pr_err("add_type: alloc val_to_name failed\n");
-		return false;
+		kvfree(new_type_val_to_struct);
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
+	if (symtab_insert(&db->p_types, key, type)) {
+		pr_err("add_type: insert symtab failed.\n");
+		kvfree(new_val_to_name_types);
+		kvfree(new_type_val_to_struct);
+		kvfree(new_type_attr_map_array);
+		goto err_free_key_type;
+	}
+
+	db->p_types.nprim = value;
+	kvfree(db->type_attr_map_array);
 	db->type_attr_map_array = new_type_attr_map_array;
 	ebitmap_init(&db->type_attr_map_array[value - 1]);
 	ebitmap_set_bit(&db->type_attr_map_array[value - 1], value - 1, 1);
 
+	kvfree(db->type_val_to_struct_array);
 	db->type_val_to_struct_array = new_type_val_to_struct;
 	db->type_val_to_struct_array[value - 1] = type;
 
+	kvfree(db->sym_val_to_name[SYM_TYPES]);
 	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
 	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
 
@@ -856,44 +892,58 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 
 #elif defined(CONFIG_IS_HW_HISI)
 	/*
-   * Huawei use type_attr_map and type_val_to_struct.
-   * And use ebitmap not flex_array.
-   */
-	size_t new_size = sizeof(struct ebitmap) * db->p_types.nprim;
+	 * Huawei use type_attr_map and type_val_to_struct.
+	 * And use ebitmap not flex_array.
+	 */
 	struct ebitmap *new_type_attr_map =
-		(krealloc(db->type_attr_map, new_size, GFP_KERNEL));
-
-	struct type_datum **new_type_val_to_struct =
-		krealloc(db->type_val_to_struct,
-			 sizeof(*db->type_val_to_struct) * db->p_types.nprim,
-			 GFP_KERNEL);
-
+		ksu_kdup_grow(db->type_attr_map,
+			      sizeof(struct ebitmap) * (value - 1),
+			      sizeof(struct ebitmap) * value);
 	if (!new_type_attr_map) {
 		pr_err("add_type: alloc type_attr_map failed\n");
-		return false;
+		goto err_free_key_type;
 	}
 
+	struct type_datum **new_type_val_to_struct =
+		ksu_kdup_grow(db->type_val_to_struct,
+			      sizeof(*db->type_val_to_struct) * (value - 1),
+			      sizeof(*db->type_val_to_struct) * value);
 	if (!new_type_val_to_struct) {
 		pr_err("add_type: alloc type_val_to_struct failed\n");
-		return false;
+		kfree(new_type_attr_map);
+		goto err_free_key_type;
 	}
 
 	char **new_val_to_name_types =
-		krealloc(db->sym_val_to_name[SYM_TYPES],
-			 sizeof(char *) * db->symtab[SYM_TYPES].nprim,
-			 GFP_KERNEL);
+		ksu_kdup_grow(db->sym_val_to_name[SYM_TYPES],
+			      sizeof(char *) * (value - 1),
+			      sizeof(char *) * value);
 	if (!new_val_to_name_types) {
 		pr_err("add_type: alloc val_to_name failed\n");
-		return false;
+		kfree(new_type_val_to_struct);
+		kfree(new_type_attr_map);
+		goto err_free_key_type;
 	}
 
+	if (symtab_insert(&db->p_types, key, type)) {
+		pr_err("add_type: insert symtab failed.\n");
+		kfree(new_val_to_name_types);
+		kfree(new_type_val_to_struct);
+		kfree(new_type_attr_map);
+		goto err_free_key_type;
+	}
+
+	db->p_types.nprim = value;
+	kfree(db->type_attr_map);
 	db->type_attr_map = new_type_attr_map;
 	ebitmap_init(&db->type_attr_map[value - 1], HISI_SELINUX_EBITMAP_RO);
 	ebitmap_set_bit(&db->type_attr_map[value - 1], value - 1, 1);
 
+	kfree(db->type_val_to_struct);
 	db->type_val_to_struct = new_type_val_to_struct;
 	db->type_val_to_struct[value - 1] = type;
 
+	kfree(db->sym_val_to_name[SYM_TYPES]);
 	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
 	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
 
@@ -907,51 +957,57 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 #else
 	// flex_array is not extensible, we need to create a new bigger one instead
 	struct flex_array *new_type_attr_map_array =
-		flex_array_alloc(sizeof(struct ebitmap), db->p_types.nprim,
+		flex_array_alloc(sizeof(struct ebitmap), value,
 				 GFP_KERNEL | __GFP_ZERO);
-
-	struct flex_array *new_type_val_to_struct =
-		flex_array_alloc(sizeof(struct type_datum *), db->p_types.nprim,
-				 GFP_KERNEL | __GFP_ZERO);
-
-	struct flex_array *new_val_to_name_types =
-		flex_array_alloc(sizeof(char *), db->symtab[SYM_TYPES].nprim,
-				 GFP_KERNEL | __GFP_ZERO);
-
 	if (!new_type_attr_map_array) {
 		pr_err("add_type: alloc type_attr_map_array failed\n");
-		return false;
+		goto err_free_key_type;
 	}
 
+	struct flex_array *new_type_val_to_struct =
+		flex_array_alloc(sizeof(struct type_datum *), value,
+				 GFP_KERNEL | __GFP_ZERO);
 	if (!new_type_val_to_struct) {
 		pr_err("add_type: alloc type_val_to_struct failed\n");
-		return false;
+		flex_array_free(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
+	struct flex_array *new_val_to_name_types =
+		flex_array_alloc(sizeof(char *), value,
+				 GFP_KERNEL | __GFP_ZERO);
 	if (!new_val_to_name_types) {
 		pr_err("add_type: alloc val_to_name failed\n");
-		return false;
+		flex_array_free(new_type_val_to_struct);
+		flex_array_free(new_type_attr_map_array);
+		goto err_free_key_type;
 	}
 
 	// preallocate so we don't have to worry about the put ever failing
-	if (flex_array_prealloc(new_type_attr_map_array, 0, db->p_types.nprim,
+	if (flex_array_prealloc(new_type_attr_map_array, 0, value,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_attr_map_array failed\n");
-		return false;
+		goto err_free_fa;
 	}
 
-	if (flex_array_prealloc(new_type_val_to_struct, 0, db->p_types.nprim,
+	if (flex_array_prealloc(new_type_val_to_struct, 0, value,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_val_to_struct_array failed\n");
-		return false;
+		goto err_free_fa;
 	}
 
-	if (flex_array_prealloc(new_val_to_name_types, 0,
-				db->symtab[SYM_TYPES].nprim,
+	if (flex_array_prealloc(new_val_to_name_types, 0, value,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc val_to_name_types failed\n");
-		return false;
+		goto err_free_fa;
 	}
+
+	if (symtab_insert(&db->p_types, key, type)) {
+		pr_err("add_type: insert symtab failed.\n");
+		goto err_free_fa;
+	}
+
+	db->p_types.nprim = value;
 
 	int j;
 	void *old_elem;
@@ -970,7 +1026,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 					   GFP_KERNEL | __GFP_ZERO);
 	}
 
-	for (j = 0; j < db->symtab[SYM_TYPES].nprim; j++) {
+	for (j = 0; j < db->sym_val_to_name[SYM_TYPES]->total_nr_elements; j++) {
 		old_elem =
 			flex_array_get_ptr(db->sym_val_to_name[SYM_TYPES], j);
 		if (old_elem)
@@ -1014,7 +1070,17 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 				1);
 	}
 	return true;
+
+err_free_fa:
+	flex_array_free(new_val_to_name_types);
+	flex_array_free(new_type_val_to_struct);
+	flex_array_free(new_type_attr_map_array);
 #endif
+
+err_free_key_type:
+	kfree(key);
+	kfree(type);
+	return false;
 
 #else
 	return false;
@@ -1056,11 +1122,7 @@ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
 	struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
 #elif defined(CONFIG_IS_HW_HISI)
-	/*
-   *   HISI_SELINUX_EBITMAP_RO is Huawei's unique features.
-   */
-	struct ebitmap *sattr = &db->type_attr_map[type->value - 1],
-		       HISI_SELINUX_EBITMAP_RO;
+	struct ebitmap *sattr = &db->type_attr_map[type->value - 1];
 #else
 	struct ebitmap *sattr =
 		flex_array_get(db->type_attr_map_array, type->value - 1);
@@ -1094,13 +1156,13 @@ static bool add_typeattribute(struct policydb *db, const char *type,
 		pr_info("type %s does not exist\n", type);
 		return false;
 	} else if (type_d->attribute) {
-		pr_info("type %s is an attribute\n", attr);
+		pr_info("type %s is an attribute\n", type);
 		return false;
 	}
 
 	struct type_datum *attr_d = symtab_search(&db->p_types, attr);
 	if (attr_d == NULL) {
-		pr_info("attribute %s does not exist\n", type);
+		pr_info("attribute %s does not exist\n", attr);
 		return false;
 	} else if (!attr_d->attribute) {
 		pr_info("type %s is not an attribute \n", attr);
@@ -1137,11 +1199,6 @@ bool ksu_enforce(struct policydb *db, const char *type)
 bool ksu_typeattribute(struct policydb *db, const char *type, const char *attr)
 {
 	return add_typeattribute(db, type, attr);
-}
-
-bool ksu_exists(struct policydb *db, const char *type)
-{
-	return symtab_search(&db->p_types, type) != NULL;
 }
 
 // Access vector rules

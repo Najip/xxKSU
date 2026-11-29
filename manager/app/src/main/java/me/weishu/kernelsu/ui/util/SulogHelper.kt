@@ -74,9 +74,11 @@ internal fun parseSulogFileNames(fileNames: List<String>): List<String> {
     return fileNames
         .mapNotNull { name ->
             val match = SULOG_FILE_NAME_REGEX.matchEntire(name) ?: return@mapNotNull null
-            val date = LocalDate.parse(match.groupValues[1])
-            val rotation = match.groupValues[2].takeIf { it.isNotEmpty() }?.toInt() ?: 0
-            Triple(name, date, rotation)
+            runCatching {
+                val date = LocalDate.parse(match.groupValues[1])
+                val rotation = match.groupValues[2].takeIf { it.isNotEmpty() }?.toInt() ?: 0
+                Triple(name, date, rotation)
+            }.getOrNull()
         }
         .sortedWith(compareByDescending<Triple<String, LocalDate, Int>> { it.second }.thenByDescending { it.third })
         .map { it.first }

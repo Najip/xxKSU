@@ -22,7 +22,7 @@ fn parse_single_word(input: &str) -> IResult<&str, &str> {
 fn parse_bracket_objs(input: &str) -> IResult<&str, SeObject<'_>> {
     let (input, (_, words, _)) = (
         tag("{"),
-        take_while_m_n(1, 100, |c: char| is_sepolicy_char(c) || c.is_whitespace()),
+        take_while_m_n(1, 4096, |c: char| is_sepolicy_char(c) || c.is_whitespace()),
         tag("}"),
     )
         .parse(input)?;
@@ -322,9 +322,10 @@ impl<'a> SeObjectParser<'a> for GenFsCon<'a> {
         let (input, _) = space1(input)?;
         let (input, fs) = parse_single_word(input)?;
         let (input, _) = space1(input)?;
-        let (input, path) = parse_single_word(input)?;
+        let (input, path) = take_while1(|c: char| !c.is_whitespace() && c != ';').parse(input)?;
         let (input, _) = space1(input)?;
-        let (input, context) = parse_single_word(input)?;
+        let (input, context) =
+            take_while1(|c: char| !c.is_whitespace() && c != ';').parse(input)?;
         Ok((input, GenFsCon::new(fs, path, context)))
     }
 }
@@ -362,7 +363,9 @@ where
         if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
             continue;
         }
-        if let Ok((_, statement)) = PolicyStatement::parse(trimmed_line) {
+        if let Ok((rest, statement)) = PolicyStatement::parse(trimmed_line)
+            && rest.is_empty()
+        {
             statements.push(statement);
         } else if strict {
             bail!("Failed to parse policy statement: {line}")

@@ -37,13 +37,15 @@ static const struct kernel_param_ops block_modules_param_ops = {
 };
 module_param_cb(block_modules, &block_modules_param_ops, NULL, 0);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
 #define __AARCH64_init_module 105
 static syscall_fn_t aarch64_init_module __read_mostly = nullptr;
-asmlinkage long hook_aarch64_init_module_ret(const struct pt_regs *regs)
+static __nocfi asmlinkage long hook_aarch64_init_module_ret(const struct pt_regs *regs)
 {
-	extern long __arm64_sys_init_module(const struct pt_regs *regs);
-	long ret = __arm64_sys_init_module(regs);
+	syscall_fn_t orig = READ_ONCE(aarch64_init_module);
+	if (unlikely(!orig))
+		return -ENOSYS;
+	long ret = orig(regs);
 	if (ret == -EPERM)
 		return 0;
 	return ret;
@@ -51,27 +53,30 @@ asmlinkage long hook_aarch64_init_module_ret(const struct pt_regs *regs)
 
 #define __AARCH64_finit_module 273
 static syscall_fn_t aarch64_finit_module __read_mostly = nullptr;
-asmlinkage long hook_aarch64_finit_module_ret(const struct pt_regs *regs)
+static __nocfi asmlinkage long hook_aarch64_finit_module_ret(const struct pt_regs *regs)
 {
-	extern long __arm64_sys_finit_module(const struct pt_regs *regs);
-	long ret = __arm64_sys_finit_module(regs);
+	syscall_fn_t orig = READ_ONCE(aarch64_finit_module);
+	if (unlikely(!orig))
+		return -ENOSYS;
+	long ret = orig(regs);
 	if (ret == -EPERM)
 		return 0;
 	return ret;
 }
+
+static struct task_struct *unhook_init_module_thread __read_mostly = nullptr;
 
 static int ksu_unhook_syscall_init_module(void *unused)
 {
 	set_user_nice(current, 19); // low prio
 	pr_info("%s: kthread init!\n", __func__);
 
-start: // watchdog will flip this anyway, we can loop forever
-	if (!!*(volatile bool *)&ksu_boot_completed)
-		goto cleanup;
-	msleep(10000);
-	goto start;
+	while (!kthread_should_stop()) {
+		if (!!*(volatile bool *)&ksu_boot_completed)
+			break;
+		msleep_interruptible(10000);
+	}
 
-cleanup:
 	restore_syscall((void *)&aarch64_init_module, __AARCH64_init_module, (void *)hook_aarch64_init_module_ret, native_sct);
 	restore_syscall((void *)&aarch64_finit_module, __AARCH64_finit_module, (void *)hook_aarch64_finit_module_ret, native_sct);
 
@@ -84,12 +89,14 @@ static inline void ksu_hook_syscall_init_module(void)
 	replace_syscall((void *)&aarch64_init_module, __AARCH64_init_module, (void *)hook_aarch64_init_module_ret, native_sct);
 	replace_syscall((void *)&aarch64_finit_module, __AARCH64_finit_module, (void *)hook_aarch64_finit_module_ret, native_sct);
 
-	kthread_run(ksu_unhook_syscall_init_module, NULL, "kthread");
+	struct task_struct *t = kthread_run(ksu_unhook_syscall_init_module, NULL, "kthread");
+	if (!IS_ERR(t))
+		unhook_init_module_thread = t;
 }
 #endif
 
 // Merge the configured names into the kernel's native module_blacklist.
-void __init ksu_module_blacklist_init(void)
+noinline void __init ksu_module_blacklist_init(void)
 {
 	char **native_blacklist;
 	const char *existing;
@@ -129,7 +136,7 @@ void __init ksu_module_blacklist_init(void)
 	kick_all_cpus_sync();
 	pr_info("module_blacklist: blocking modules: %s\n", merged);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
 	ksu_hook_syscall_init_module();
 #endif
 }
@@ -138,6 +145,15 @@ void __init ksu_module_blacklist_init(void)
 
 void __exit ksu_module_blacklist_exit(void)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
+	if (unhook_init_module_thread) {
+		kthread_stop(unhook_init_module_thread);
+		unhook_init_module_thread = nullptr;
+	} else {
+		restore_syscall((void *)&aarch64_init_module, __AARCH64_init_module, (void *)hook_aarch64_init_module_ret, native_sct);
+		restore_syscall((void *)&aarch64_finit_module, __AARCH64_finit_module, (void *)hook_aarch64_finit_module_ret, native_sct);
+	}
+#endif
 	// Intentionally does NOT restore the original module_blacklist pointer.
 	// The module loader reads module_blacklist in blacklisted() without any
 	// lock or READ_ONCE, testing it for NULL and then dereferencing it; swapping

@@ -30,7 +30,7 @@ grep_cmdline() {
 }
 
 grep_prop() {
-  local REGEX="s/$1=//p"
+  local REGEX="s/^$1=//p"
   shift
   local FILES=$@
   [ -z "$FILES" ] && FILES='/system/build.prop'
@@ -55,8 +55,8 @@ is_mounted() {
 abort() {
   ui_print "$1"
   $BOOTMODE || recovery_cleanup
-  [ ! -z $MODPATH ] && rm -rf $MODPATH
-  rm -rf $TMPDIR
+  [ -n "$MODPATH" ] && rm -rf "$MODPATH"
+  rm -rf "$TMPDIR"
   exit 1
 }
 
@@ -195,8 +195,8 @@ mount_partitions() {
 
   # Mount ro partitions
   if is_mounted /system_root; then
-    umount /system 2&>/dev/null
-    umount /system_root 2&>/dev/null
+    umount /system 2>/dev/null
+    umount /system_root 2>/dev/null
   fi
   mount_ro_ensure "system$SLOT app$SLOT" /system
   if [ -f /system/init -o -L /system/init ]; then
@@ -281,6 +281,10 @@ check_managed_features() {
         ui_print "! WARNING: Feature '$feature' is already MANAGED by another module"
         ui_print "!          Feature conflicts may occur!"
         ;;
+      "forced")
+        ui_print "! WARNING: Feature '$feature' is FORCED by kernel config"
+        ui_print "!          This module may not be able to override it!"
+        ;;
       "supported")
         ui_print "- Feature '$feature' is supported and available"
         ;;
@@ -318,6 +322,11 @@ mark_remove() {
   mkdir -p ${1%/*} 2>/dev/null
   mknod $1 c 0 0
   chmod 644 $1
+}
+
+mark_replace() {
+  mkdir -p "$1" 2>/dev/null
+  mktouch "$1/.replace"
 }
 
 request_size_check() {
@@ -371,23 +380,24 @@ install_module() {
   fi
 
   # Extract prop file
-  unzip -o "$ZIPFILE" module.prop -d $TMPDIR >&2
-  [ ! -f $TMPDIR/module.prop ] && abort "! Unable to extract zip file!"
+  unzip -o "$ZIPFILE" module.prop -d "$TMPDIR" >&2
+  [ ! -f "$TMPDIR/module.prop" ] && abort "! Unable to extract zip file!"
 
   local MODDIRNAME=modules
   $BOOTMODE && MODDIRNAME=modules_update
   local MODULEROOT=$NVBASE/$MODDIRNAME
-  MODID=`grep_prop id $TMPDIR/module.prop`
-  MODNAME=`grep_prop name $TMPDIR/module.prop`
-  MODAUTH=`grep_prop author $TMPDIR/module.prop`
-  MODPATH=$MODULEROOT/$MODID
+  MODID=$(grep_prop id "$TMPDIR/module.prop")
+  MODNAME=$(grep_prop name "$TMPDIR/module.prop")
+  MODAUTH=$(grep_prop author "$TMPDIR/module.prop")
+  [ -z "$MODID" ] && abort "! Invalid module id!"
+  MODPATH="$MODULEROOT/$MODID"
 
   # Check managed features
-  check_managed_features $TMPDIR/module.prop
+  check_managed_features "$TMPDIR/module.prop"
 
   # Create mod paths
-  rm -rf $MODPATH
-  mkdir -p $MODPATH
+  rm -rf "$MODPATH"
+  mkdir -p "$MODPATH"
 
   if is_legacy_script; then
     unzip -oj "$ZIPFILE" module.prop install.sh uninstall.sh 'common/*' -d $TMPDIR >&2

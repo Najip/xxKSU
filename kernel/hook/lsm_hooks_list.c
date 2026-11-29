@@ -160,8 +160,10 @@ static int ksu_hack_lsm_slot(void *hook_head, uintptr_t *old_ptr, uintptr_t new_
 	static_assert(sizeof(struct security_hook_list) >= 4 * sizeof(uintptr_t));
 	static_assert(offsetof(struct security_hook_list, hook) == 3 * sizeof(uintptr_t));
 
-	// technincally next/first
+	// technically next/first; reject NULL (hlist) and self-pointer (empty list_head)
 	uintptr_t node = *(uintptr_t *)hook_head;
+	if (!node || node == (uintptr_t)hook_head)
+		return 1;
 	uintptr_t hook_slot_addr = node + 3 * sizeof(uintptr_t);
 
 	uintptr_t current_hook = *(uintptr_t *)hook_slot_addr;
@@ -171,7 +173,7 @@ static int ksu_hack_lsm_slot(void *hook_head, uintptr_t *old_ptr, uintptr_t new_
 	}
 
 #if defined(CONFIG_KALLSYMS) // kallsyms strstr check
-	char symbuf[KSYM_NAME_LEN];
+	char symbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(symbuf, current_hook);
 	if (!strstr(symbuf, hook_name)) {
 		pr_info("LSM: expected: %s on 0x%lx mismatches ksym: %s\n", hook_name, current_hook, symbuf);
@@ -180,8 +182,8 @@ static int ksu_hack_lsm_slot(void *hook_head, uintptr_t *old_ptr, uintptr_t new_
 	pr_info("LSM: expected: %s on 0x%lx matches ksym: %s\n", hook_name, current_hook, symbuf);
 #endif
 
-	// *old_ptr = current_hook;
-	patch_ptr_slot_kick_cpu((void **)old_ptr, (void *)current_hook);
+	if (old_ptr)
+		patch_ptr_slot_kick_cpu((void **)old_ptr, (void *)current_hook);
 
 	if (sizeof(struct security_hook_list) == 5 * sizeof(uintptr_t))
 		pr_info("LSM: 0x%lx found at 0x%lx slot, name: %s \n", current_hook, hook_slot_addr, *(char **)(node + 4 * sizeof(uintptr_t)));
@@ -205,8 +207,8 @@ static void ksu_bruteforce_lsm_slot(uintptr_t *old_ptr, uintptr_t new_ptr, const
 	uintptr_t *heads_arr = (uintptr_t *)&security_hook_heads;
 	constexpr size_t compiled_size = sizeof(security_hook_heads);
 
-	unsigned int total_slots = ksu_get_ksym_size((uintptr_t *)&security_hook_heads, compiled_size) / sizeof(uintptr_t);
-	pr_info("LSM: slots: const: %u / live: %u addr: 0x%lx\n", compiled_size/sizeof(uintptr_t),  total_slots, heads_arr);
+	unsigned int total_slots = ksu_get_ksym_size((uintptr_t)&security_hook_heads, compiled_size) / sizeof(uintptr_t);
+	pr_info("LSM: slots: const: %zu / live: %u addr: 0x%lx\n", compiled_size / sizeof(uintptr_t), total_slots, (uintptr_t)heads_arr);
 
 	uintptr_t first_node = 0;
 	uintptr_t current_hook_fn = 0;
@@ -216,7 +218,7 @@ start_scan:
 	if (!!copy_from_kernel_nofault(&first_node, &heads_arr[i], sizeof(first_node)))
 		goto increment;
 
-	if (!first_node)
+	if (!first_node || first_node == (uintptr_t)&heads_arr[i])
 		goto increment;
 
 	uintptr_t hook_slot_addr = first_node + (3 * sizeof(uintptr_t));
@@ -226,7 +228,7 @@ start_scan:
 	if (!current_hook_fn)
 		goto increment;
 
-	char symbuf[KSYM_NAME_LEN];
+	char symbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(symbuf, current_hook_fn);
 	if (!strstr(symbuf, hook_name))
 		goto increment;
@@ -258,12 +260,11 @@ do {												\
 do {												\
 	if (!hook_name##_fn)									\
 		break;										\
-	uintptr_t __dummy; /* dummy storage */							\
 	pr_info("LSM: Restoring original hook for %s\n", #hook_name);				\
 	void *hook_head = (void *)&security_hook_heads.hook_name;				\
-	int r = ksu_hack_lsm_slot(hook_head, &__dummy, (uintptr_t)hook_name##_fn, #hook_name);	\
+	int r = ksu_hack_lsm_slot(hook_head, nullptr, (uintptr_t)hook_name##_fn, #hook_name);	\
 	if (r == 2)										\
-		ksu_bruteforce_lsm_slot(&__dummy, (uintptr_t)hook_name##_fn, #hook_name);	\
+		ksu_bruteforce_lsm_slot(nullptr, (uintptr_t)hook_name##_fn, #hook_name);	\
 } while (0)
 
 static int ksu_restore_file_permission(void *data)

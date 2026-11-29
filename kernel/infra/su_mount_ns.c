@@ -66,7 +66,7 @@ try_setns:;
 	long ret = kern_path("/proc/1/ns/mnt", LOOKUP_FOLLOW, &ns_path);
 	if (ret) {
 		revert_creds(saved);
-		pr_warn("kern_path /proc/1/ns/mnt fail! ret: %d\n", ret);
+		pr_warn("kern_path /proc/1/ns/mnt fail! ret: %ld\n", ret);
 		goto out;
 	}
 	revert_creds(saved);

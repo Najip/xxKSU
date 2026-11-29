@@ -95,7 +95,8 @@ pub fn save_binary_config(features: &HashMap<u32, u64>) -> Result<()> {
     crate::utils::ensure_dir_exists(Path::new(defs::WORKING_DIR))?;
 
     let path = Path::new(FEATURE_CONFIG_PATH);
-    let mut file = File::create(path).with_context(|| "Failed to create feature config")?;
+    let tmp_path = path.with_extension("tmp");
+    let mut file = File::create(&tmp_path).with_context(|| "Failed to create temp feature config")?;
 
     file.write_all(&FEATURE_MAGIC.to_le_bytes())
         .with_context(|| "Failed to write magic")?;
@@ -116,6 +117,10 @@ pub fn save_binary_config(features: &HashMap<u32, u64>) -> Result<()> {
 
     file.sync_all()
         .with_context(|| "Failed to sync feature config")?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| "Failed to atomically replace feature config")?;
 
     log::info!("Saved {} features to config", features.len());
     Ok(())

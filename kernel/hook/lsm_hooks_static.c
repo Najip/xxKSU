@@ -63,7 +63,7 @@ asmlinkage long hook_aarch64_setresuid(const struct pt_regs *regs)
 	return ret;
 }
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 #define __ARMEABI_setresuid 208
 static void *armeabi_setresuid __read_mostly = nullptr;
 asmlinkage long hook_armeabi_setresuid(const struct pt_regs *regs)
@@ -79,7 +79,7 @@ asmlinkage long hook_armeabi_setresuid(const struct pt_regs *regs)
 #endif
 
 #if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 #define __ARMEABI_read		3
 extern long __arm64_sys_read(const struct pt_regs *regs);
 static syscall_fn_t armeabi_read __read_mostly = nullptr;
@@ -90,7 +90,7 @@ asmlinkage long hook_armeabi_read(const struct pt_regs *regs)
 	ksu_handle_sys_read_fd(fd);
 	return __arm64_sys_read(regs);
 }
-#endif // CONFIG_COMPAT
+#endif // KSU_HOOK_COMPAT
 #define __AARCH64_read		63
 extern long __arm64_sys_read(const struct pt_regs *regs);
 static syscall_fn_t aarch64_read __read_mostly = nullptr;
@@ -109,7 +109,7 @@ loop_start:
 	if (*(volatile bool *)&ksu_vfs_read_hook)
 		goto loop_start;
 
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 	restore_syscall((void *)&armeabi_read, __ARMEABI_read, (void *)hook_armeabi_read, compat_sct);
 #endif
 	restore_syscall((void *)&aarch64_read, __AARCH64_read, (void *)hook_aarch64_read, native_sct);
@@ -188,7 +188,7 @@ __overloaded static int ksu_inode_setxattr_legacy(INODE_SETXATTR_TYPE_legacy)
 )
 
 #define __ksym_size(callsite)	ksu_get_ksym_size(callsite, (256 * sizeof(uint32_t)))
-static void print_branch_targets(uintptr_t callsite, uintptr_t symbol_addr, char *hook_name)
+static void print_branch_targets(uintptr_t callsite, uintptr_t symbol_addr, const char *hook_name)
 {
 	char buf1[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(buf1, symbol_addr);
@@ -231,14 +231,14 @@ rename_hook_done:
 	if (ret) {
 		pr_info("LSM: security_task_fix_setuid: err: %d ! fallback to sys_setresuid!\n", ret);
 		replace_syscall((void *)&aarch64_setresuid, __AARCH64_setresuid, (void *)hook_aarch64_setresuid, native_sct);
-	#ifdef CONFIG_COMPAT
+	#ifdef KSU_HOOK_COMPAT
 		replace_syscall((void *)&armeabi_setresuid, __ARMEABI_setresuid, (void *)hook_armeabi_setresuid, compat_sct);
 	#endif
 	} else
 		pr_info("LSM: security_task_fix_setuid: ret %d \n", ret);
 
 #if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 	replace_syscall((void *)&armeabi_read, __ARMEABI_read, (void *)hook_armeabi_read, compat_sct);
 #endif
 	replace_syscall((void *)&aarch64_read, __AARCH64_read, (void *)hook_aarch64_read, native_sct);
@@ -273,7 +273,7 @@ static void ksu_decide_setprocattr(bool sh_hooked)
 
 #undef INODE_SETXATTR_TYPE_idmap
 #undef INODE_SETXATTR_TYPE_userns
-#undef INODE_SETXATTR_TYPE_idmap
+#undef INODE_SETXATTR_TYPE_legacy
 #undef ksu_inode_setxattr_overloaded
 
 #undef SETPROCATTR_TYPE_lsmid

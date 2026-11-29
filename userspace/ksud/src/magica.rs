@@ -65,20 +65,31 @@ fn enable_adb_root(port: u16) -> Result<()> {
         "Executing",
     )?;
 
-    // Set properties via internal API
-    rp.set("ro.debuggable", "1")
-        .context("Failed to set ro.debuggable")?;
-    info!("Executing: resetprop -n ro.debuggable 1");
-    rp.set("ro.adb.secure", "0")
-        .context("Failed to set ro.adb.secure")?;
-    info!("Executing: resetprop -n ro.adb.secure 0");
+    // Set properties via internal API (always restore 0444 permissions on error)
+    let set_res = (|| -> Result<()> {
+        rp.set("ro.debuggable", "1")
+            .context("Failed to set ro.debuggable")?;
+        info!("Executing: resetprop -n ro.debuggable 1");
+        rp.set("ro.adb.secure", "0")
+            .context("Failed to set ro.adb.secure")?;
+        info!("Executing: resetprop -n ro.adb.secure 0");
+        Ok(())
+    })();
 
-    // Restore permissions and restart adbd
-    exec_shell_commands(
+    let restore_res = exec_shell_commands(
         &[
             ("chmod", &["0444", props_serial]),
             ("chmod", &["0444", &debuggable_context]),
             ("chmod", &["0444", &adb_secure_context]),
+        ],
+        "Executing",
+    );
+    set_res?;
+    restore_res?;
+
+    // Restart adbd
+    exec_shell_commands(
+        &[
             ("setprop", &["service.adb.root", "1"]),
             ("setprop", &["service.adb.tcp.port", &port_str]),
             ("setprop", &["ctl.restart", "adbd"]),
@@ -144,16 +155,24 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
 
     let self_path = std::env::current_exe().context("Failed to get self exe path")?;
 
+    anyhow::ensure!(
+        !package_name.is_empty()
+            && package_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_'),
+        "Invalid package name: {package_name}"
+    );
+    let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let self_quoted = shell_quote(&self_path.to_string_lossy());
+    let pkg_quoted = shell_quote(package_name);
+
     // Execute late-load with --post-magica via adb shell.
     // The late-load process has full root + su domain and will:
     // 1. Load kernelsu.ko, enforce SELinux, run stage scripts
     // 2. Restore adb properties (disable adb root/tcp mode)
     let allow_shell_arg = if allow_shell { " --allow-shell" } else { "" };
     let cmd = format!(
-        "{} late-load --post-magica --package-name {}{}",
-        self_path.display(),
-        package_name,
-        allow_shell_arg
+        "{self_quoted} late-load --post-magica --package-name {pkg_quoted}{allow_shell_arg}"
     );
     info!("Executing '{cmd}' via adb shell...");
     let mut stdout = Vec::new();

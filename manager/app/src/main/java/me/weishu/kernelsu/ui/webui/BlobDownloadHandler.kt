@@ -121,8 +121,10 @@ object BlobDownloadHandler {
 
     private fun closeDownload(downloadId: String) {
         pendingDownloads.remove(downloadId)?.let { download ->
-            runCatching { download.outputStream.close() }
-            runCatching { download.tempFile.delete() }
+            synchronized(download) {
+                runCatching { download.outputStream.close() }
+                runCatching { download.tempFile.delete() }
+            }
         }
     }
 

@@ -34,7 +34,9 @@ class RandomAccessFileInterface {
     @JavascriptInterface
     fun readBytes(id: String, len: Int): String = runCatching {
         val raf = openFiles[id] ?: return ""
-        val buffer = ByteArray(len)
+        if (len <= 0) return ""
+        val clamped = len.coerceAtMost(64 * 1024)
+        val buffer = ByteArray(clamped)
         val bytesRead = synchronized(raf) { raf.read(buffer) }
         if (bytesRead > 0) {
             Base64.encodeToString(buffer, 0, bytesRead, Base64.NO_WRAP)
@@ -194,11 +196,12 @@ class RandomAccessFileInterface {
     }
 
     fun closeAll() {
-        openFiles.forEach { (id, raf) ->
-            runCatching {
-                synchronized(raf) { raf.close() }
-            }.onFailure { Log.e(TAG, "closeAll failed for $id", it) }
+        openFiles.entries.forEach { (id, raf) ->
+            if (openFiles.remove(id, raf)) {
+                runCatching {
+                    synchronized(raf) { raf.close() }
+                }.onFailure { Log.e(TAG, "closeAll failed for $id", it) }
+            }
         }
-        openFiles.clear()
     }
 }

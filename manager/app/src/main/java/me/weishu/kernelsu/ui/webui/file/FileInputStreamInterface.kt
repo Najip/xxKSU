@@ -23,23 +23,13 @@ class FileInputStreamInterface {
     @JavascriptInterface
     fun read(id: String): String = runCatching {
         val stream = KsuIO.openInputStreams[id] ?: return ""
-        val bytesRead = stream.readInto()
-        if (bytesRead > 0) {
-            Base64.encodeToString(stream.buffer(), 0, bytesRead, Base64.NO_WRAP)
-        } else {
-            ""
-        }
+        stream.readBase64()
     }.onFailure { Log.e(TAG, "FileInputStream read failed", it) }.getOrElse { "" }
 
     @JavascriptInterface
     fun read(id: String, maxBytes: Int): String = runCatching {
         val stream = KsuIO.openInputStreams[id] ?: return ""
-        val bytesRead = stream.readInto(maxBytes)
-        if (bytesRead > 0) {
-            Base64.encodeToString(stream.buffer(), 0, bytesRead, Base64.NO_WRAP)
-        } else {
-            ""
-        }
+        stream.readBase64(maxBytes)
     }.onFailure { Log.e(TAG, "FileInputStream read(maxBytes) failed", it) }.getOrElse { "" }
 
     @JavascriptInterface
@@ -84,16 +74,18 @@ internal class ManagedInputStream(
     private var buffer = ByteArray(defaultChunkSize)
 
     @Synchronized
-    fun readInto(maxBytes: Int = defaultChunkSize): Int {
+    fun readBase64(maxBytes: Int = defaultChunkSize): String {
         val requestedSize = maxBytes.coerceIn(1, maxChunkSize)
         if (buffer.size < requestedSize) {
             buffer = ByteArray(requestedSize)
         }
-        return stream.read(buffer, 0, requestedSize)
+        val bytesRead = stream.read(buffer, 0, requestedSize)
+        return if (bytesRead > 0) {
+            Base64.encodeToString(buffer, 0, bytesRead, Base64.NO_WRAP)
+        } else {
+            ""
+        }
     }
-
-    @Synchronized
-    fun buffer(): ByteArray = buffer
 
     @Synchronized
     fun available(): Int = stream.available()

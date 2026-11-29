@@ -4,6 +4,7 @@ import me.weishu.kernelsu.core.utils.DataSourceChannel
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.archivers.zip.ZipMethod
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -157,20 +158,31 @@ class ExtractImage(
                     StandardOpenOption.TRUNCATE_EXISTING
                 ).use { fileChannel ->
                     val mapped = fileChannel.map(FileChannel.MapMode.READ_WRITE, 0, entry.size)
-                    val sourceChannel = channel.slice(entry.dataOffset, entry.size)
-                    sourceChannel.read(mapped)
+                    channel.slice(entry.dataOffset, entry.size).use { sourceChannel ->
+                        while (mapped.hasRemaining()) {
+                            val read = sourceChannel.read(mapped)
+                            if (read <= 0) {
+                                throw EOFException("Unexpected EOF while reading ${entry.name}")
+                            }
+                        }
+                    }
                 }
             }
 
             ZipMethod.DEFLATED.code -> {
-                InflaterInputStream(
-                    channel.streamRead(entry.dataOffset, entry.compressedSize),
-                    Inflater(true),
-                    16 * 1024
-                ).use { input ->
-                    FileOutputStream(outFile).use { out ->
-                        input.copyTo(out)
+                val inflater = Inflater(true)
+                try {
+                    InflaterInputStream(
+                        channel.streamRead(entry.dataOffset, entry.compressedSize),
+                        inflater,
+                        16 * 1024
+                    ).use { input ->
+                        FileOutputStream(outFile).use { out ->
+                            input.copyTo(out)
+                        }
                     }
+                } finally {
+                    inflater.end()
                 }
             }
 

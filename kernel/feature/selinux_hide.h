@@ -66,9 +66,9 @@ static inline struct ksu_hide_buf *ksu_selinux_hide_get_buf(struct ksu_hide_buf 
 
 check_buf:
 	buf = __atomic_load_n(g_buf, __ATOMIC_ACQUIRE);
-	__atomic_store_n(slot, buf, __ATOMIC_RELEASE);
+	__atomic_store_n(slot, buf, __ATOMIC_SEQ_CST);
 
-	if (buf != __atomic_load_n(g_buf, __ATOMIC_ACQUIRE))
+	if (buf != __atomic_load_n(g_buf, __ATOMIC_SEQ_CST))
 		goto check_buf;
 
 	return buf;
@@ -92,11 +92,20 @@ static inline void ksu_selinux_hide_hazptr_free(struct ksu_hide_buf *old_ptr)
 	unsigned int cpu;
 	for_each_possible_cpu(cpu) {
 		struct ksu_hide_buf **slot = per_cpu_ptr(ksu_selinux_hide_hazptr_slot, cpu);
-		while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == old_ptr)
+		while (__atomic_load_n(slot, __ATOMIC_SEQ_CST) == old_ptr)
 			cpu_relax();
 	}
 
 	kfree(old_ptr);
+}
+
+static inline bool ksu_hide_entry_eq(const char *entry, const char *name)
+{
+	size_t nlen = strlen(name);
+	return entry[0] == ':' &&
+	       !strncmp(entry + 1, name, nlen) &&
+	       entry[nlen + 1] == ':' &&
+	       entry[nlen + 2] == '\0';
 }
 
 static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
@@ -121,10 +130,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		while (ksu_hide_type_list->len > offset) {
 			const char *current_type = ksu_hide_type_list->data + offset;
 
-			char tmp_buf[64];
-			snprintf(tmp_buf, sizeof(tmp_buf), ":%s:", name);
-
-			if (!strcmp(current_type, tmp_buf))
+			if (ksu_hide_entry_eq(current_type, name))
 				return;
 
 			offset = offset + strlen(current_type) + 1;
@@ -143,7 +149,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		char *w_ptr = new_ptr->data + old_len;
 		sprintf(w_ptr, ":%s:", name);
 
-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_type_list, new_ptr, __ATOMIC_ACQ_REL);
+		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_type_list, new_ptr, __ATOMIC_SEQ_CST);
 		ksu_selinux_hide_hazptr_free(old_ptr);
 
 		pr_info("selinux_hide: tracking type: %s\n", w_ptr);
@@ -173,11 +179,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 			const char *tgt_chk = src_chk + src_sz;
 			size_t tgt_sz = strlen(tgt_chk) + 1; // for \0
 
-			char src_buf[64], tgt_buf[64];
-			snprintf(src_buf, sizeof(src_buf), ":%s:", src);
-			snprintf(tgt_buf, sizeof(tgt_buf), ":%s:", tgt);
-
-			if (!strcmp(src_chk, src_buf) && !strcmp(tgt_chk, tgt_buf))
+			if (ksu_hide_entry_eq(src_chk, src) && ksu_hide_entry_eq(tgt_chk, tgt))
 				return;
 
 			offset = offset + src_sz + tgt_sz;
@@ -199,7 +201,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		char *w_ptr_tgt = w_ptr_src + strlen(w_ptr_src) + 1;
 		sprintf(w_ptr_tgt, ":%s:", tgt);
 
-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_rule_list, new_ptr, __ATOMIC_ACQ_REL);
+		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_rule_list, new_ptr, __ATOMIC_SEQ_CST);
 		ksu_selinux_hide_hazptr_free(old_ptr);
 
 		pr_info("selinux_hide: tracking rule: %s %s\n", w_ptr_src, w_ptr_tgt);
@@ -214,7 +216,6 @@ static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, 
 	if (!str)
 		return false;
 
-	kick_all_cpus_sync();
 { // scope++
 	struct ksu_hide_buf *type_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_type_list);
 	if (unlikely(!type_buf))
@@ -235,10 +236,22 @@ check_rule:
 	if (types_only)
 		return false;
 
-	// double strstr
-	const char *str2 = strnchr(str, limit, ' ');
-	if (!str2)
+	// match sscanf("%s %s %hu") whitespace semantics in sel_write_access()
+	size_t i = 0;
+	while (i < limit && (str[i] == ' ' || str[i] == '\t' || str[i] == '\n' || str[i] == '\r' || str[i] == '\v' || str[i] == '\f'))
+		i++;
+	size_t src_start = i;
+	while (i < limit && str[i] != '\0' && str[i] != ' ' && str[i] != '\t' && str[i] != '\n' && str[i] != '\r' && str[i] != '\v' && str[i] != '\f')
+		i++;
+	size_t src_len = i - src_start;
+	if (!src_len || i >= limit || str[i] == '\0')
 		return false;
+	while (i < limit && (str[i] == ' ' || str[i] == '\t' || str[i] == '\n' || str[i] == '\r' || str[i] == '\v' || str[i] == '\f'))
+		i++;
+	if (i >= limit || str[i] == '\0')
+		return false;
+	const char *str2 = str + i;
+	size_t tgt_limit = limit - i;
 
 { // scope++
 	struct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);
@@ -253,7 +266,7 @@ check_rule:
 		const char *tgt_rule = src_rule + src_sz;
 		size_t tgt_sz = strlen(tgt_rule) + 1;
 
-		if (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))
+		if (strnstr(str + src_start, src_rule, src_len) && strnstr(str2, tgt_rule, tgt_limit))
 			return true;
 
 		offset = offset + src_sz + tgt_sz;
@@ -264,15 +277,19 @@ check_rule:
 
 static __always_inline void replace_after_second_colon(char *str, size_t bound)
 {
-	if (!str)
+	if (!str || !bound)
 		return;
 
 	const char *first = __builtin_memchr(str, ':', bound);
 	if (!first)
 		return;
 
-	char *second = __builtin_memchr(first, ':', bound - (first - str));
-	if (!second || !second[1] || !second[2])
+	size_t rem = bound - (size_t)(first - str) - 1;
+	if (!rem)
+		return;
+
+	char *second = __builtin_memchr(first + 1, ':', rem);
+	if (!second || (size_t)(second - str) + 2 >= bound || !second[1] || !second[2])
 		return;
 
 	if (second[2] != '6')
@@ -291,8 +308,9 @@ static noinline void do_useless_alloc(size_t sz)
 	if (sz > 256)
 		sz = 256;
 
-	volatile char *heap __zoffstack(sz * 4 + n);
-	memset_explicit(heap, s[0], sz * 4 + n);
+	volatile char *heap __offstack_flags(sz * 4 + n, GFP_NOFS | __GFP_ZERO);
+	if (heap)
+		memset_explicit(heap, s[0], sz * 4 + n);
 	memset_explicit(stack, s[1], n);
 }
 

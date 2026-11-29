@@ -81,13 +81,14 @@ static void load_module_rc_once(void)
 	const char *path = NULL;
 	loff_t pos = 0;
 	ssize_t r;
-	size_t fsize;
+	loff_t fsize;
 	const struct cred *old_cred;
 
 	if (loaded)
 		return;
 	loaded = true;
- 
+	module_rc_len = 0;
+
 	old_cred = override_creds(ksu_cred);
 
 	f = open_module_rc(&path);
@@ -102,19 +103,23 @@ static void load_module_rc_once(void)
 	}
 
 	fsize = i_size_read(file_inode(f));
-	if (fsize == 0) {
+	if (fsize <= 0) {
 		pr_warn("module rc: skip empty module rc\n");
 		goto out_close_file;
 	}
+	if (fsize > MODULE_RC_MAX) {
+		pr_warn("module rc: %s truncated from %lld to %d\n", path, fsize, MODULE_RC_MAX);
+		fsize = MODULE_RC_MAX;
+	}
 
-	module_rc_buf = kvmalloc(fsize, GFP_KERNEL);
+	module_rc_buf = kvmalloc((size_t)fsize, GFP_KERNEL);
 	if (!module_rc_buf) {
-		pr_err("module rc: alloc %zu failed\n", fsize);
+		pr_err("module rc: alloc %lld failed\n", fsize);
 		goto out_close_file;
 	}
 
-	r = kernel_read(f, module_rc_buf, fsize, &pos);
- 
+	r = kernel_read(f, module_rc_buf, (size_t)fsize, &pos);
+
 	if (r <= 0) {
 		pr_err("module rc: read failed: %zd\n", r);
 		kvfree(module_rc_buf);
@@ -122,7 +127,7 @@ static void load_module_rc_once(void)
 		goto out_close_file;
 	}
 
-	module_rc_len = r;
+	module_rc_len = (size_t)r;
 	pr_info("module rc: loaded %zu bytes from %s\n", module_rc_len, path);
 
 out_close_file:
@@ -158,8 +163,11 @@ static noinline void set_module_rc_len_vfs()
 		return; 
 
 	struct inode *inode = d_inode(path.dentry);
-	if (inode && S_ISREG(inode->i_mode))
-		module_rc_len = i_size_read(inode);
+	if (inode && S_ISREG(inode->i_mode)) {
+		loff_t fsize = i_size_read(inode);
+		if (fsize > 0)
+			module_rc_len = (size_t)fsize;
+	}
 
 	path_put(&path);
 
@@ -212,7 +220,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len && (size_t)ret < count) {
+	if (module_rc_buf && module_rc_pos < module_rc_len && (size_t)ret < count) {
 		append_count = module_rc_len - module_rc_pos;
 		if (append_count > count - ret)
 			append_count = count - ret;
@@ -268,7 +276,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len) {
+	if (module_rc_buf && module_rc_pos < module_rc_len) {
 		append_count = copy_to_iter(module_rc_buf + module_rc_pos, module_rc_len - module_rc_pos, to);
 		if (!append_count) {
 			pr_info("read_iter_proxy: module append error, appended %zd\n", module_rc_pos);
@@ -323,11 +331,10 @@ static noinline void ksu_install_rc_hook(struct file *file)
 
 	// we only process the first read
 	static bool rc_hooked = false;
-	if (rc_hooked) {
+	if (__atomic_exchange_n(&rc_hooked, true, __ATOMIC_ACQ_REL)) {
 		// we don't need these hooks, unregister it!
 		return;
 	}
-	rc_hooked = true;
 	stop_init_rc_hook();
 
 	// since we already have domains, selinux is initialized, we can apply rules and shit
@@ -401,20 +408,13 @@ static inline void ksu_common_newfstat_ret(unsigned int fd_int, void **statbuf_p
 		return;
 
 	// if init process is running, try to grab module_rc length
-	// preempt check is because we are also running newfstat hook on kprobe
-	// and we really cannot kern_path on it safely
-	if (preemptible())
-		set_module_rc_len_vfs();
+	// copy_from_user/copy_to_user and kern_path require sleepable context
+	if (!preemptible())
+		return;
+
+	set_module_rc_len_vfs();
 
 	pr_info("%s: stat init.rc \n", syscall_name);
-
-	// we do this for kretprobe's reusability
-	// this is pretty short, so nbd
-	bool got_flipped = false;
-	if (!preemptible()) {
-		preempt_enable();
-		got_flipped = true;
-	}
 
 /**
  * NOTE: Workaround to OABI's (likely) write-alignment issue.
@@ -428,7 +428,7 @@ static inline void ksu_common_newfstat_ret(unsigned int fd_int, void **statbuf_p
 	struct stat64 k_stat64;
 	if (copy_from_user(&k_stat64, statbuf, sizeof(struct stat64))) {
 		pr_info("%s: read statbuf 0x%lx failed \n", syscall_name, (uintptr_t)statbuf);
-		goto out;
+		return;
 	}
 
 	// take note of signed + unsigned math here (ksu_rc_len, module_rc_len are size_t)
@@ -443,14 +443,14 @@ static inline void ksu_common_newfstat_ret(unsigned int fd_int, void **statbuf_p
 	if (copy_to_user(statbuf, &k_stat64, sizeof(struct stat64)))
 		pr_info("%s: copy_to_user stat64 failed\n", syscall_name);
 
-	goto out;
+	return;
 
 stat_native:;
 #endif
 	struct stat k_stat;
 	if (copy_from_user(&k_stat, statbuf, sizeof(struct stat))) {
 		pr_info("%s: read statbuf 0x%lx failed \n", syscall_name, (uintptr_t)statbuf);
-		goto out;
+		return;
 	}
 
 	// take note of signed + unsigned math here (ksu_rc_len, module_rc_len are size_t)
@@ -463,10 +463,6 @@ stat_native:;
 
 	if (copy_to_user(statbuf, &k_stat, sizeof(struct stat)))
 		pr_info("%s: copy_to_user stat failed\n", syscall_name);
-
-out:
-	if (got_flipped)
-		preempt_disable();
 
 	return;
 }
@@ -520,7 +516,7 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	static int vol_up_cnt = 0;
 	static int vol_down_cnt = 0;
 
-	if (!value)
+	if (value != 1)
 		return;
 	
 	if (type != EV_KEY)
@@ -606,8 +602,6 @@ static void vol_detector_disconnect(struct input_handle *handle)
 	kfree(handle);
 }
 
-MODULE_DEVICE_TABLE(input, vol_detector_ids);
-
 static struct input_handler vol_detector_handler = {
         .event =	vol_detector_event,
         .connect =	vol_detector_connect,
@@ -673,20 +667,23 @@ static void stop_init_rc_hook()
 	ksu_disable_vfs_read_branch();
 	ksu_disable_preinit_branch(nullptr);
 
-	kthread_run(ksu_hook_watchdog, NULL, "watchdog");
+	kthread_run(ksu_hook_watchdog, NULL, "kthread");
 }
 
 static void ksu_stop_input_hook_runtime()
 {
-	if (!ksu_input_hook) { return; }
-	ksu_input_hook = false;
+	if (!__atomic_exchange_n(&ksu_input_hook, false, __ATOMIC_ACQ_REL))
+		return;
 	pr_info("stop input_hook\n");
-	
+
 	vol_detector_exit();
 }
 
 void __init ksu_ksud_init()
 {
-	vol_detector_init();
+	if (vol_detector_init()) {
+		pr_warn("vol_detector: register failed, disabling input hook\n");
+		ksu_input_hook = false;
+	}
 }
 

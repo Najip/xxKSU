@@ -16,30 +16,30 @@ struct ksu_event_queue *ksu_sulog_get_queue(void);
 
 static noinline void do_ksu_sulog_emit_sucompat_pre(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
-	const char __user *const __user *argv_user = (const char __user *const __user *)*argv;
+	const char __user *const __user *argv_user = argv ? (const char __user *const __user *)*argv : nullptr;
 	struct ksu_sulog_pending_event *pending_root_execve = ksu_sulog_capture_root_execve(filename_kernel, filename_user, argv_user, GFP_KERNEL);
 	ksu_sulog_emit_pending(pending_root_execve, 0, GFP_KERNEL);
 }
 
-static noinline void do_ksu_sulog_emit_sucompat_post(const char *filename_kernel, const char __user *filename_user, void ***argv)
+static noinline struct ksu_sulog_pending_event *do_ksu_sulog_capture_sucompat(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
-	const char __user *const __user *argv_user = (const char __user *const __user *)*argv;
-	struct ksu_sulog_pending_event *pending_sucompat = ksu_sulog_capture_sucompat(filename_kernel, filename_user, argv_user, GFP_KERNEL);
-	ksu_sulog_emit_pending(pending_sucompat, 0, GFP_KERNEL);
+	const char __user *const __user *argv_user = argv ? (const char __user *const __user *)*argv : nullptr;
+	return ksu_sulog_capture_sucompat(filename_kernel, filename_user, argv_user, GFP_KERNEL);
 }
 
 #ifdef KSU_CAN_USE_JUMP_LABEL // see kernel_compat.h
 DEFINE_STATIC_KEY_FALSE(ksu_sulog_key);
 static __always_inline void ksu_sulog_emit_sucompat_pre(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
-	if (static_branch_unlikely(&ksu_sulog_key))
+	if (static_branch_unlikely(&ksu_sulog_key) && current_uid().val == 0)
 		do_ksu_sulog_emit_sucompat_pre(filename_kernel, filename_user, argv);
 }
 
-static __always_inline void ksu_sulog_emit_sucompat_post(const char *filename_kernel, const char __user *filename_user, void ***argv)
+static __always_inline struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_gated(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
 	if (static_branch_unlikely(&ksu_sulog_key))
-		do_ksu_sulog_emit_sucompat_post(filename_kernel, filename_user, argv);
+		return do_ksu_sulog_capture_sucompat(filename_kernel, filename_user, argv);
+	return nullptr;
 }
 
 static inline void ksu_sulog_branch_enable() { static_branch_enable(&ksu_sulog_key); smp_mb(); }
@@ -50,14 +50,15 @@ static bool ksu_sulog_enabled __read_mostly;
 
 static __always_inline void ksu_sulog_emit_sucompat_pre(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
-	if (unlikely(ksu_sulog_enabled))
+	if (unlikely(ksu_sulog_enabled) && current_uid().val == 0)
 		do_ksu_sulog_emit_sucompat_pre(filename_kernel, filename_user, argv);
 }
 
-static __always_inline void ksu_sulog_emit_sucompat_post(const char *filename_kernel, const char __user *filename_user, void ***argv)
+static __always_inline struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat_gated(const char *filename_kernel, const char __user *filename_user, void ***argv)
 {
 	if (unlikely(ksu_sulog_enabled))
-		do_ksu_sulog_emit_sucompat_post(filename_kernel, filename_user, argv);
+		return do_ksu_sulog_capture_sucompat(filename_kernel, filename_user, argv);
+	return nullptr;
 }
 
 static inline void ksu_sulog_branch_enable() { } // no-op

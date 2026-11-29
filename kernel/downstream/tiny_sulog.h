@@ -24,7 +24,7 @@ struct sulog_entry {
 } __attribute__((aligned(8)));
 
 #define SULOG_ENTRY_MAX 250
-#define SULOG_BUFSIZ SULOG_ENTRY_MAX * (sizeof (struct sulog_entry))
+#define SULOG_BUFSIZ (SULOG_ENTRY_MAX * sizeof(struct sulog_entry))
 
 static void *sulog_buf_ptr = nullptr;
 static uint32_t sulog_index_next = 0;
@@ -53,12 +53,12 @@ static void tiny_sulog_init_heap()
 static inline uint32_t boottime_s_get()
 {
 	ktime_t boottime_kt = ktime_get_boottime();
+	uint64_t boottime_s = (uint64_t)ktime_to_ns(boottime_kt);
 
-#ifdef CONFIG_64BIT 
-	uint64_t boottime_s = *(uint64_t *)&boottime_kt / 1000000000;
+#ifdef CONFIG_64BIT
+	boottime_s /= 1000000000ULL;
 #else
-	uint64_t boottime_s = *(uint64_t *)&boottime_kt;
-	do_div(boottime_s, 1000000000);
+	do_div(boottime_s, 1000000000U);
 #endif
 
 	return (uint32_t)boottime_s;
@@ -73,7 +73,7 @@ static inline uint32_t boottime_s_get()
  *	__ATOMIC_SEQ_CST sequential consitency, full barrier, atomic op
  *
  */
-static noinline void write_sulog(uint8_t sym)
+static noinline void write_sulog_uid(uint8_t sym, uid_t uid)
 {
 	if (unlikely(!sulog_buf_ptr))
 		return;
@@ -82,7 +82,7 @@ static noinline void write_sulog(uint8_t sym)
 
 	// WARNING!!! this is LE only!
 	entry.s_time = boottime_s_get();
-	entry.data = (uint32_t)current_uid().val;
+	entry.data = (uint32_t)uid;
 	*((char *)&entry.data + 3) = sym;
 
 	// reserve slot
@@ -106,6 +106,11 @@ retry:
 
 	// 64-bit is also atomic on armv7 via ldrexd + strexd, https://godbolt.org/z/7Tqnrcceq
 	__atomic_store((uint64_t *)sulog_buf_ptr + slot, (uint64_t *)&entry, __ATOMIC_RELEASE);
+}
+
+static inline void write_sulog(uint8_t sym)
+{
+	write_sulog_uid(sym, current_uid().val);
 }
 
 struct sulog_entry_rcv_ptr {

@@ -34,7 +34,7 @@ int ksu_bprm_check(struct linux_binprm *bprm)
 
 int ksu_file_permission(struct file *file, int mask)
 {
-#if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
+#if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
 #ifdef KSU_CAN_USE_JUMP_LABEL
 	if (static_branch_likely(&ksud_vfs_read_key))
 		ksu_install_rc_hook(file);
@@ -59,7 +59,7 @@ int ksu_hide_setprocattr(const char *name, void *value, size_t size)
 static bool lsm_setxattr_hook __read_mostly = true;
 int ksu_hide_inode_setxattr(struct dentry *dentry, const char *name, void *value, size_t *size, int *flags)
 {
-	if (lsm_setxattr_hook)
+	if (lsm_setxattr_hook && size)
 		ksu_hide_setxattr_inline(name, value, *size);
 	return 0;
 }
@@ -81,6 +81,6 @@ static void ksu_decide_setprocattr(bool sh_hooked)
 	if (!sh_hooked)
 		return;
 	lsm_procattr_hook = false;
-	pr_info("LSM: security_inode_procattr unhooked!\n");
+	pr_info("LSM: security_setprocattr unhooked!\n");
 }
 

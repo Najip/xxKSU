@@ -24,14 +24,35 @@ struct uid_data {
 	char package[KSU_MAX_PACKAGE_NAME];
 };
 
-static void crown_manager(const char *apk, struct list_head *uid_data)
+static noinline void crown_manager(const char *apk, struct list_head *uid_data)
 {
 	struct list_head *list = (struct list_head *)uid_data;
 	struct uid_data *np;
+	char dir[DATA_PATH_LEN];
+	char pkg[KSU_MAX_PACKAGE_NAME];
+	const char *last_slash = strrchr(apk, '/');
+	size_t dir_len;
+
+	if (!last_slash || last_slash == apk) {
+		pr_err("crown_manager: invalid apk path: %s\n", apk);
+		return;
+	}
+	dir_len = (size_t)(last_slash - apk);
+	if (dir_len >= sizeof(dir)) {
+		pr_err("crown_manager: apk dir path too long: %s\n", apk);
+		return;
+	}
+	memcpy(dir, apk, dir_len);
+	dir[dir_len] = '\0';
+
+	if (get_pkg_from_apk_dir_path(pkg, dir) < 0) {
+		pr_err("crown_manager: failed to extract package from %s\n", apk);
+		return;
+	}
 
 	list_for_each_entry (np, list, list) {
-		if (test_extra_pkgs(np->package) || strncmp(np->package, KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME) == 0) {
-			pr_info("Crowning manager: uid=%d\n", np->uid);
+		if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {
+			pr_info("Crowning manager: %s uid=%d\n", np->package, np->uid);
 			ksu_set_manager_appid(np->uid);
 			break;
 		}
@@ -63,7 +84,7 @@ struct my_dir_context {
 #define FILLDIR_ACTOR_STOP -EINVAL
 #endif
 
-static bool maybe_manager_apk_dir(const char *path)
+static noinline bool maybe_manager_apk_dir(const char *path)
 {
 	_Static_assert(sizeof(KSU_PACKAGE_NAME) < KSU_MAX_PACKAGE_NAME, "KSU_PACKAGE_NAME too long!");
 	char pkg[KSU_MAX_PACKAGE_NAME];
@@ -130,7 +151,6 @@ static FILLDIR_RETURN_TYPE my_actor(MY_ACTOR_CTX_ARG, const char *name, int name
 	if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
 		if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
 			snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-			strcpy(cached_manager_apk_path, candidate_path);
 		}
 		// As soon as we met the base.apk, we can stop
 		return FILLDIR_ACTOR_STOP;
@@ -205,16 +225,18 @@ static noinline void search_manager(const char *path, int depth, struct list_hea
 			if (!candidate_path[0])
 				goto skip_iterate;
 
-			// As soon as we get the manager apk path, we can stop
-			stop = 1;
-
 			bool is_manager = is_manager_apk(candidate_path);
 			pr_info("Found manager base.apk at path: %s, is_manager: %d\n", candidate_path, is_manager);
 
-			// Only crown if signature verification pass
-			if (unlikely(!is_manager))
+			// Only crown if signature verification pass; keep scanning on mismatch
+			if (unlikely(!is_manager)) {
+				candidate_path[0] = '\0';
 				goto skip_iterate;
+			}
 
+			// Cache path and stop only after signature verification passes
+			strscpy(cached_manager_apk_path, candidate_path, sizeof(cached_manager_apk_path));
+			stop = 1;
 			crown_manager(candidate_path, uid_data);
 
 		skip_iterate:
@@ -242,9 +264,15 @@ static bool is_uid_exist(uid_t uid, char *package, void *data)
 
 static void throne_tracker_fn(bool prune_only)
 {
+	const struct cred *saved = NULL;
+	if (ksu_cred && !is_ksu_domain())
+		saved = override_creds(ksu_cred);
+
 	struct file *fp = filp_open(SYSTEM_PACKAGES_LIST_PATH, O_RDONLY, 0);
 	if (IS_ERR(fp)) {
 		pr_err("%s: open " SYSTEM_PACKAGES_LIST_PATH " failed: %ld\n", __func__, PTR_ERR(fp));
+		if (saved)
+			revert_creds(saved);
 		return;
 	}
 
@@ -306,35 +334,39 @@ static void throne_tracker_fn(bool prune_only)
 		goto prune;
 
 	// first, check if manager_uid exist!
-	uid_t manager_package_uid = KSU_INVALID_APPID;
+	// scan all matching entries so an unverified extra package cannot invalidate a crowned manager
+	bool crowned_present = false;
+	bool any_candidate = false;
+	uid_t crowned_appid = ksu_is_manager_appid_valid() ? ksu_get_manager_appid() : KSU_INVALID_APPID;
 	bool need_rescan = false;
 	list_for_each_entry (np, &uid_list, list) {
 		if (test_extra_pkgs(np->package) || strcmp(np->package, KSU_PACKAGE_NAME) == 0) {
-			manager_package_uid = np->uid;
-			break;
+			any_candidate = true;
+			if (crowned_appid != KSU_INVALID_APPID && np->uid == crowned_appid) {
+				crowned_present = true;
+				break;
+			}
 		}
 	}
 
-	if (manager_package_uid == KSU_INVALID_APPID) {
+	if (!any_candidate) {
 		cached_manager_apk_path[0] = 0;
 		if (ksu_is_manager_appid_valid()) {
 			pr_info("manager is uninstalled, invalidate it!\n");
 			ksu_invalidate_manager_uid();
 			goto prune;
 		}
+	} else if (crowned_present) {
+		// uid unchanged, skip
+		pr_info("manager uid unchanged, skip search!\n");
 	} else {
-		if (!ksu_is_manager_appid_valid()) {
-			need_rescan = true;
-		} else if (unlikely(np->uid != ksu_get_manager_appid())) {
+		if (ksu_is_manager_appid_valid()) {
 			// this should not happen in normal android system
 			pr_info("manager uid changed, invalidate it!\n");
 			cached_manager_apk_path[0] = 0;
 			ksu_invalidate_manager_uid();
-			need_rescan = true;
-		} else {
-			// uid unchanged, skip
-			pr_info("manager uid unchanged, skip search!\n");
 		}
+		need_rescan = true;
 	}
 
 	if (need_rescan) {
@@ -364,7 +396,54 @@ out:
 	list_for_each_entry_safe (np, n, &uid_list, list) {
 		list_del(&np->list);
 		kfree(np);
-	}	
+	}
+	if (saved)
+		revert_creds(saved);
+}
+
+static bool wait_for_packages_list_ready(void)
+{
+	const struct cred *saved = ksu_cred ? override_creds(ksu_cred) : NULL;
+	int tries = 0;
+	bool ready = true;
+
+test_tmp:
+	if (!is_file_existing("/data/system/packages.list.tmp"))
+		goto test_list;
+
+	if (++tries > 150) {
+		pr_warn("throne_tracker: packages.list.tmp stuck, continuing\n");
+		goto test_list;
+	}
+
+	if (IS_ENABLED(CONFIG_KSU_DEBUG))
+		pr_info("throne_tracker: rename not finished! retry!\n");
+
+	msleep(20); // yield
+	goto test_tmp;
+
+test_list:
+	tries = 0;
+test_list_loop:
+	if (is_file_stable(SYSTEM_PACKAGES_LIST_PATH))
+		goto out;
+
+	if (++tries > 150) {
+		pr_warn("throne_tracker: packages.list unstable timeout, aborting\n");
+		ready = false;
+		goto out;
+	}
+
+	if (IS_ENABLED(CONFIG_KSU_DEBUG))
+		pr_info("throne_tracker: rename not finished! retry!\n");
+
+	msleep(20); // yield
+	goto test_list_loop;
+
+out:
+	if (saved)
+		revert_creds(saved);
+	return ready;
 }
 
 static int throne_tracker_thread(void *data)
@@ -376,27 +455,9 @@ static int throne_tracker_thread(void *data)
 
 	guarded_mutex_lock(&throne_tracker_mutex);
 
-test_tmp:
-	if (!is_file_existing("/data/system/packages.list.tmp"))
-		goto test_list;
+	if (!wait_for_packages_list_ready())
+		return 0;
 
-	if (IS_ENABLED(CONFIG_KSU_DEBUG))
-		pr_info("throne_tracker: rename not finished! retry!\n");
-
-	msleep(20); // yield
-	goto test_tmp;
-
-test_list:
-	if (is_file_stable(SYSTEM_PACKAGES_LIST_PATH))
-		goto start_tt;
-
-	if (IS_ENABLED(CONFIG_KSU_DEBUG))
-		pr_info("throne_tracker: rename not finished! retry!\n");
-
-	msleep(20); // yield
-	goto test_list;	
-
-start_tt:
 	// lessen that window where user opens manager right away, yet its not crowned
 	set_user_nice(current, -10);
 
@@ -411,17 +472,13 @@ start_tt:
 void track_throne(bool prune_only)
 {
 #ifndef CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED
-	static void *label = &&first_run;
-	goto *label;
-
-first_run:
-	mutex_lock(&throne_tracker_mutex);
-	throne_tracker_fn(prune_only);
-	mutex_unlock(&throne_tracker_mutex);
-
-	label = &&threaded;
-	return;
-threaded:
+	static atomic_t first_run = ATOMIC_INIT(1);
+	if (atomic_cmpxchg(&first_run, 1, 0) == 1) {
+		mutex_lock(&throne_tracker_mutex);
+		throne_tracker_fn(prune_only);
+		mutex_unlock(&throne_tracker_mutex);
+		return;
+	}
 #endif
 	// HACK: force cast prune_only to be a void *
 	kthread_run(throne_tracker_thread, (void *)prune_only, "kthread");

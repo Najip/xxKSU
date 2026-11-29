@@ -59,7 +59,7 @@ void ksu_event_queue_destroy(struct ksu_event_queue *queue)
 	unsigned long irq_flags;
 
 	ksu_event_queue_mark_closed(queue);
-	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP | POLLHUP);
+	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP);
 
 	mutex_lock(&queue->read_lock);
 	spin_lock_irqsave(&queue->lock, irq_flags);
@@ -77,7 +77,7 @@ void ksu_event_queue_destroy(struct ksu_event_queue *queue)
 	spin_unlock_irqrestore(&queue->lock, irq_flags);
 	mutex_unlock(&queue->read_lock);
 
-	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP | POLLHUP);
+	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP);
 }
 
 int ksu_event_queue_push(struct ksu_event_queue *queue, __u16 type, __u16 flags, const void *payload, __u32 len, gfp_t gfp)
@@ -364,10 +364,10 @@ __poll_t ksu_event_queue_poll(struct ksu_event_queue *queue, struct file *file, 
 
 	spin_lock_irqsave(&queue->lock, irq_flags);
 	if (ksu_event_queue_has_data_locked(queue)) {
-		mask |= POLLIN | POLLRDNORM;
+		mask |= EPOLLIN | EPOLLRDNORM;
 	}
 	if (queue->closed) {
-		mask |= POLLHUP;
+		mask |= EPOLLHUP;
 	}
 	spin_unlock_irqrestore(&queue->lock, irq_flags);
 
@@ -377,7 +377,7 @@ __poll_t ksu_event_queue_poll(struct ksu_event_queue *queue, struct file *file, 
 void ksu_event_queue_close(struct ksu_event_queue *queue)
 {
 	ksu_event_queue_mark_closed(queue);
-	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP | POLLHUP);
+	wake_up_interruptible_poll(&queue->read_wait, EPOLLHUP);
 }
 
 bool ksu_event_queue_has_data(struct ksu_event_queue *queue)

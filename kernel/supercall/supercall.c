@@ -24,8 +24,8 @@ static const struct file_operations anon_ksu_fops = {
 	.release = anon_ksu_release,
 };
 
-// Install KSU fd to current process
-static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long permissions)
+// Install KSU fd to current process; if u_fd != NULL, publish to userspace before fd_install
+static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long permissions, void __user *u_fd)
 {
 	struct ksu_driver_context *context;
 	struct file *filp;
@@ -54,6 +54,13 @@ static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long 
 		return PTR_ERR(filp);
 	}
 
+	if (u_fd && copy_to_user(u_fd, &fd, sizeof(fd))) {
+		pr_err("install ksu fd reply err\n");
+		fput(filp);
+		put_unused_fd(fd);
+		return -EFAULT;
+	}
+
 	fd_install(fd, filp);
 	pr_info("ksu fd installed: %d for pid %d\n", fd, current->pid);
 	return fd;
@@ -61,13 +68,13 @@ static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long 
 
 int ksu_install_fd(void)
 {
-	return ksu_install_fd_with_permissions(O_CLOEXEC, 0);
+	return ksu_install_fd_with_permissions(O_CLOEXEC, 0, NULL);
 }
 
 int ksu_install_su_fd(void)
 {
 	// This descriptor must be installed after the exec into ksud.
-	return ksu_install_fd_with_permissions(O_CLOEXEC, KSU_DRIVER_PERMISSION_SU_SESSION);
+	return ksu_install_fd_with_permissions(O_CLOEXEC, KSU_DRIVER_PERMISSION_SU_SESSION, NULL);
 }
 
 bool ksu_is_su_session_fd(const struct file *filp)
@@ -88,20 +95,18 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user 
 	if (magic2 == KSU_INSTALL_MAGIC2)
 		pr_info("sys_reboot: magic: 0x%x id: 0x%x pid: %d comm: %s \n", magic1, magic2, current->pid, current->comm);
 	else
-		pr_info("sys_reboot: magic: 0x%x id: %d pid: %d pid: %s \n", magic1, magic2, current->pid, current->comm);
+		pr_info("sys_reboot: magic: 0x%x id: %d pid: %d comm: %s \n", magic1, magic2, current->pid, current->comm);
 
 	// arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
 	// downstream: dereference arg as arg4 so we can be inline to upstream
 	void __user *arg4 = (void __user *)*arg;
 
 	if (magic2 == KSU_INSTALL_MAGIC2) {
-		int fd = ksu_install_fd();
+		int fd = ksu_install_fd_with_permissions(O_CLOEXEC, 0, arg4);
 
 		pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
-		if (copy_to_user((void __user *)arg4, &fd, sizeof(fd))) {
-			pr_err("install ksu fd reply err\n");
-			ksu_close_fd(fd);
-		}
+		if (fd < 0 && fd != -EFAULT)
+			(void)copy_to_user(arg4, &fd, sizeof(fd));
 
 		return 0;
 	}

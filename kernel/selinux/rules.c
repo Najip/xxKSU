@@ -218,6 +218,14 @@ out_unlock:
 	 * current CPU and bypass preemption checks.
 	 */
 	pr_info("%s: type: policy_rwlock \n", __func__);
+	cpumask_var_t saved_mask;
+	bool has_saved_mask = alloc_cpumask_var(&saved_mask, GFP_KERNEL);
+	if (has_saved_mask)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
+		cpumask_copy(saved_mask, current->cpus_ptr);
+#else
+		cpumask_copy(saved_mask, &current->cpus_allowed);
+#endif
 	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
 	write_lock(lock);
 	preempt_enable();
@@ -226,7 +234,9 @@ out_unlock:
 
 	preempt_disable();
 	write_unlock(lock);
-	set_cpus_allowed_ptr(current, cpu_online_mask);
+	set_cpus_allowed_ptr(current, has_saved_mask ? saved_mask : cpu_online_mask);
+	if (has_saved_mask)
+		free_cpumask_var(saved_mask);
 	goto out_flush;
 
 do_stop_machine:
@@ -504,6 +514,42 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 	}
 }
 
+#define KSU_SEPOL_CMD_OK_FLAG 0x80000000U
+
+static void sepol_track_applied_batch(u8 *payload, u64 data_len)
+{
+	struct sepol_batch_cursor cursor = {
+		.cur = payload,
+		.end = payload + (size_t)data_len,
+	};
+
+	while (cursor.cur < cursor.end) {
+		struct sepol_data header;
+		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
+		int expected_argc;
+		u32 arg_index;
+		bool applied;
+
+		if (sepol_read_cmd_header(&cursor, &header) < 0)
+			break;
+
+		applied = !!(header.cmd & KSU_SEPOL_CMD_OK_FLAG);
+		header.cmd &= ~KSU_SEPOL_CMD_OK_FLAG;
+
+		expected_argc = sepol_expected_argc(header.cmd);
+		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS)
+			break;
+
+		for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
+			if (sepol_read_string(&cursor, &args[arg_index]) < 0)
+				return;
+		}
+
+		if (applied)
+			ksu_add_shit_to_list(header.cmd, args);
+	}
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
@@ -557,6 +603,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	while (cursor.cur < cursor.end) {
 		struct sepol_data header;
 		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
+		u8 *cmd_pos = (u8 *)cursor.cur;
 		int expected_argc;
 		u32 arg_index;
 
@@ -585,8 +632,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		if (ret < 0) {
 			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 		} else {
+			u32 marked_cmd = header.cmd | KSU_SEPOL_CMD_OK_FLAG;
 			success_cmd_count++;
-			ksu_add_shit_to_list(header.cmd, args);
+			memcpy(cmd_pos, &marked_cmd, sizeof(marked_cmd));
 		}
 		cmd_index++;
 	}
@@ -597,6 +645,8 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ksu_destroy_sepolicy(old_pol);
 
 	reset_avc_cache(pol->latest_granting);
+	if (success_cmd_count > 0)
+		sepol_track_applied_batch(payload, data_len);
 	ret = success_cmd_count;
 	goto out_unlock;
 
@@ -635,7 +685,9 @@ static int handle_sepolicy_fn(void *data)
 	while (cursor.cur < cursor.end) {
 		struct sepol_data header;
 		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
+		u8 *cmd_pos = (u8 *)cursor.cur;
 		int expected_argc;
+		int cmd_ret;
 		u32 arg_index;
 
 		ret = sepol_read_cmd_header(&cursor, &header);
@@ -659,18 +711,20 @@ static int handle_sepolicy_fn(void *data)
 			}
 		}
 
-		ret = apply_one_sepolicy_cmd(db, &header, args);
-		if (ret < 0)
+		cmd_ret = apply_one_sepolicy_cmd(db, &header, args);
+		if (cmd_ret < 0) {
 			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
-		else {
+		} else {
+			u32 marked_cmd = header.cmd | KSU_SEPOL_CMD_OK_FLAG;
 			pr_info("sepol: cmd #%u success, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 			success_cmd_count++;
-			ksu_add_shit_to_list(header.cmd, args);
+			memcpy(cmd_pos, &marked_cmd, sizeof(marked_cmd));
 		}
 
 		cmd_index++;
 	}
 
+	ret = 0;
 out:
 	*(int *)(ctx->ctx_success_cmd_count) = success_cmd_count;
 	return ret;
@@ -711,6 +765,14 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	if (!lock)
 		goto do_stop_machine;
 
+	cpumask_var_t saved_mask;
+	bool has_saved_mask = alloc_cpumask_var(&saved_mask, GFP_KERNEL);
+	if (has_saved_mask)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
+		cpumask_copy(saved_mask, current->cpus_ptr);
+#else
+		cpumask_copy(saved_mask, &current->cpus_allowed);
+#endif
 	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
 	write_lock(lock);
 	preempt_enable();
@@ -719,15 +781,25 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 
 	preempt_disable();
 	write_unlock(lock);
-	set_cpus_allowed_ptr(current, cpu_online_mask);
+	set_cpus_allowed_ptr(current, has_saved_mask ? saved_mask : cpu_online_mask);
+	if (has_saved_mask)
+		free_cpumask_var(saved_mask);
 	goto out_done;
 
 do_stop_machine:
 	ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
 
 out_done:
-	if (ret)
+	if (success_cmd_count > 0)
+		sepol_track_applied_batch(payload, data_len);
+
+	if (ret) {
+		if (success_cmd_count > 0) {
+			smp_mb();
+			reset_avc_cache(get_latest_granting_inc());
+		}
 		goto out_free;
+	}
 
 	smp_mb();
 	reset_avc_cache(get_latest_granting_inc());

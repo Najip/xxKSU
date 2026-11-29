@@ -15,6 +15,7 @@ anyhow.workspace = true
 rustix = { git = "https://github.com/KernelSU2/rustix.git", rev = "4a53fbc", features = ["mount", "fs", "runtime", "system", "process"] }
 
 syscalls = { version = "0.8", default-features = false, features = [
+    "arm",
     "aarch64",
     "x86_64",
     "riscv64",
@@ -22,4 +23,4 @@ syscalls = { version = "0.8", default-features = false, features = [
 
 # for kmsg logging
 log.workspace = true
-kernlog = { git = "https://github.com/kstep/kernlog.rs" }
+kernlog = { git = "https://github.com/kstep/kernlog.rs", rev = "68caa7bf1e27baea35b00ebba786cafae0bca90f" }

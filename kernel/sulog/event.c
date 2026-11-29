@@ -102,7 +102,8 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
 		return dst_len;
 	}
 
-	return ret + 1;
+	dst[ret - 1] = '\0';
+	return ret;
 }
 
 static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user, char *dst, __u32 dst_len)
@@ -194,9 +195,14 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
 		if (!filename_len)
 			goto out_free_payload;
 	} else {
-		filename_len = strscpy(filename_buf, kernel_filename, KSU_SULOG_MAX_FILENAME_LEN);
-		if (!filename_len || filename_len < 0)
-			goto out_free_payload;		
+		__u32 cap = min(remaining, KSU_SULOG_MAX_FILENAME_LEN);
+		ssize_t copied = strscpy(filename_buf, kernel_filename, cap);
+		if (copied == -E2BIG)
+			filename_len = cap;
+		else if (copied < 0)
+			goto out_free_payload;
+		else
+			filename_len = (__u32)copied + 1;
 	}
 
 	remaining -= filename_len;

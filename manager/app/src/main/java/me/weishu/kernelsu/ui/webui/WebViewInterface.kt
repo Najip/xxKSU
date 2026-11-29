@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -19,11 +20,13 @@ import android.view.Window
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.topjohnwu.superuser.CallbackList
+import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.ShellUtils
 import com.topjohnwu.superuser.internal.UiThreadHandler
 import kotlinx.coroutines.CoroutineScope
@@ -44,11 +47,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Collections
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 
 class WebViewInterface(private val state: WebUIState) {
     private val webView get() = state.webView
     private val modDir get() = state.modDir
+    private val activeShells = Collections.newSetFromMap(ConcurrentHashMap<Shell, Boolean>())
 
     @JavascriptInterface
     fun exec(cmd: String): String {
@@ -60,17 +66,21 @@ class WebViewInterface(private val state: WebUIState) {
         exec(cmd, null, callbackFunc)
     }
 
+    private fun shellQuote(arg: String): String = "'${arg.replace("'", "'\\''")}'"
+
     private fun processOptions(sb: StringBuilder, options: String?) {
         val opts = if (options == null) JSONObject() else JSONObject(options)
 
         val cwd = opts.optString("cwd")
         if (!TextUtils.isEmpty(cwd)) {
-            sb.append("cd ${cwd};")
+            sb.append("cd ${shellQuote(cwd)};")
         }
 
         opts.optJSONObject("env")?.let { env ->
             env.keys().forEach { key ->
-                sb.append("export ${key}=${env.getString(key)};")
+                if (key.matches(Regex("^[A-Za-z_][A-Za-z0-9_]*$"))) {
+                    sb.append("export ${key}=${shellQuote(env.getString(key))};")
+                }
             }
         }
     }
@@ -109,16 +119,17 @@ class WebViewInterface(private val state: WebUIState) {
         processOptions(finalCommand, options)
 
         if (args.isNotEmpty()) {
-            finalCommand.append(command).append(" ")
+            finalCommand.append(shellQuote(command)).append(" ")
             val argsArray = JSONArray(args)
             for (i in 0 until argsArray.length()) {
-                finalCommand.append(argsArray.getString(i)).append(" ")
+                finalCommand.append(shellQuote(argsArray.getString(i))).append(" ")
             }
         } else {
             finalCommand.append(command)
         }
 
         val shell = createRootShell(true)
+        activeShells.add(shell)
 
         val emitData = fun(name: String, data: String) {
             val jsCode =
@@ -150,12 +161,6 @@ class WebViewInterface(private val state: WebUIState) {
         }
 
         completableFuture.thenAccept { result ->
-            val emitExitCode =
-                $$"javascript: (function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
-            webView?.post {
-                webView?.loadUrl(emitExitCode)
-            }
-
             if (result.code != 0) {
                 val emitErrCode =
                     "javascript: (function() { try { var err = new Error(); err.exitCode = ${result.code}; err.message = ${
@@ -169,7 +174,14 @@ class WebViewInterface(private val state: WebUIState) {
                     webView?.loadUrl(emitErrCode)
                 }
             }
+
+            val emitExitCode =
+                $$"javascript: (function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
+            webView?.post {
+                webView?.loadUrl(emitExitCode)
+            }
         }.whenComplete { _, _ ->
+            activeShells.remove(shell)
             runCatching { shell.close() }
         }
     }
@@ -288,6 +300,9 @@ class WebViewInterface(private val state: WebUIState) {
     fun pm() = KsuPm
 
     fun destroy() {
+        val shells = activeShells.toList()
+        activeShells.clear()
+        shells.forEach { runCatching { it.close() } }
         KsuIO.destroy()
     }
 }
@@ -331,49 +346,62 @@ class WebUIDownloadInterface(private val state: WebUIState) {
 
         scope.launch {
             var pendingUri: Uri? = null
+            var pendingFile: File? = null
             val savedUri = try {
                 val decoded = Base64.decode(base64, Base64.DEFAULT)
-                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val values = android.content.ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(collection, values)
-                    ?: error("Failed to create download")
-                pendingUri = uri
                 var lastProgress = -1
-                ByteArrayInputStream(decoded).use { input ->
-                    val output = context.contentResolver.openOutputStream(uri)
-                        ?: error("Failed to open download")
-                    output.use { stream ->
-                        writeWebUIDownload(input, stream) { written ->
-                            val progress = if (decoded.isEmpty()) {
-                                100
-                            } else {
-                                ((written * 100L) / decoded.size.toLong()).toInt().coerceIn(0, 100)
-                            }
-                            DownloadManager.updateProgress(downloadId, progress)
-                            if (progress - lastProgress >= 2 || progress == 100) {
-                                notificationManager.notify(
-                                    WEBUI_NOTIFICATION_ID_BASE + downloadId,
-                                    buildProgressNotification(context, displayName, progress)
-                                )
-                                lastProgress = progress
-                            }
-                        }
+                val onBytesWritten: (Long) -> Unit = { written ->
+                    val progress = if (decoded.isEmpty()) {
+                        100
+                    } else {
+                        ((written * 100L) / decoded.size.toLong()).toInt().coerceIn(0, 100)
+                    }
+                    DownloadManager.updateProgress(downloadId, progress)
+                    if (progress - lastProgress >= 2 || progress == 100) {
+                        notificationManager.notify(
+                            WEBUI_NOTIFICATION_ID_BASE + downloadId,
+                            buildProgressNotification(context, displayName, progress)
+                        )
+                        lastProgress = progress
                     }
                 }
-                val published = android.content.ContentValues().apply {
-                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    val values = android.content.ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val uri = context.contentResolver.insert(collection, values)
+                        ?: error("Failed to create download")
+                    pendingUri = uri
+                    ByteArrayInputStream(decoded).use { input ->
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: error("Failed to open download")
+                        output.use { stream ->
+                            writeWebUIDownload(input, stream, onBytesWritten)
+                        }
+                    }
+                    val published = android.content.ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    if (context.contentResolver.update(uri, published, null, null) != 1) {
+                        error("Failed to publish download")
+                    }
+                    uri
+                } else {
+                    val target = resolveWebUIDownloadFile(File(context.cacheDir, "downloads"), displayName)
+                    pendingFile = target
+                    ByteArrayInputStream(decoded).use { input ->
+                        writeWebUIDownload(target, input, onBytesWritten = onBytesWritten)
+                    }
+                    pendingFile = null
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
                 }
-                if (context.contentResolver.update(uri, published, null, null) != 1) {
-                    error("Failed to publish download")
-                }
-                uri
             } catch (throwable: Throwable) {
                 pendingUri?.let { context.contentResolver.delete(it, null, null) }
+                pendingFile?.delete()
                 Log.e("WebUIDownload", "Failed to save $displayName", throwable)
                 DownloadManager.markFailed(downloadId, throwable.message ?: "Unknown error")
                 notificationManager.notify(WEBUI_NOTIFICATION_ID_BASE + downloadId, buildFailureNotification(context, displayName))

@@ -32,6 +32,8 @@ bool is_init(const struct cred* cred);
 
 bool is_adbd(const struct cred *cred);
 
+bool ksu_require_load_policy_perm(void);
+
 void apply_kernelsu_rules();
 
 int handle_sepolicy(void __user *user_data, u64 data_len);

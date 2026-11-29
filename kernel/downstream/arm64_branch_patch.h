@@ -64,8 +64,8 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define BRANCH_TYPE_B_OR_BL	3
 nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
 {
-	if (!target_callsite || !symbol_addr) {
-		pr_info("%s: no callsite or symbol addr specified!\n", __func__);
+	if (!target_callsite || !symbol_addr || !hook_addr || target_width <= 0) {
+		pr_info("%s: invalid callsite, symbol, hook, or width!\n", __func__);
 		return -EINVAL;
 	}
 
@@ -74,14 +74,6 @@ nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrd
 	constexpr ptrdiff_t bl_max_delta = (1L << 25) * sizeof(uint32_t); // 26 bits signed * insn size
 	uintptr_t start_addr = (uintptr_t)target_callsite;
 	uintptr_t end_addr = start_addr + target_width;
-
-	ptrdiff_t hook_to_start = (ptrdiff_t)hook_addr - (ptrdiff_t)start_addr;
-	ptrdiff_t hook_to_end = (ptrdiff_t)hook_addr - (ptrdiff_t)end_addr;
-	if (__builtin_labs(hook_to_start) >= bl_max_delta || __builtin_labs(hook_to_end) >= bl_max_delta) {
-		pr_info("%s: callsite: 0x%lx ~ 0x%lx hook: 0x%lx out of range!\n", __func__, start_addr, end_addr, hook_addr);
-		return -ERANGE;
-	}
-//	pr_info("%s: scan window start: 0x%lx end: 0x%lx in range to hook: 0x%lx deltas: %ld / %ld \n", __func__, start_addr, end_addr, hook_addr, hook_to_start, hook_to_end);
 
 	uintptr_t curr_addr = start_addr;
 	uint32_t raw_instruction; // arm64 wordsize
@@ -121,10 +113,9 @@ start_scan:
 
 	pr_info("%s: found call site at 0x%lx w/ .inst 0x%x \n", __func__, curr_addr, raw_instruction);
 
-	ptrdiff_t delta = hook_addr - curr_addr;
+	ptrdiff_t delta = (ptrdiff_t)hook_addr - (ptrdiff_t)curr_addr;
 	if (__builtin_labs(delta) >= bl_max_delta) {
-		__builtin_unreachable(); // see range check above
-		pr_info("%s: callsite 0x%lx to hook 0x%lx out of range! (delta: %ld bytes)\n",  __func__, curr_addr, hook_addr, delta);
+		pr_info("%s: callsite 0x%lx to hook 0x%lx out of range! (delta: %ld bytes)\n", __func__, curr_addr, hook_addr, delta);
 		return -ERANGE;
 	}
 

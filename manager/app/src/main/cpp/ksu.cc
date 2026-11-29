@@ -11,14 +11,15 @@
 #include <android/log.h>
 #include <dirent.h>
 #include <cstdlib>
-
-#include <unistd.h>
 #include <climits>
 #include <sys/syscall.h>
 #include <cerrno>
+#include <pthread.h>
 #include "ksu.h"
 
 static int fd = -1;
+static pthread_mutex_t ksu_fd_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ksu_info_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static inline int scan_driver_fd() {
     const char *kName = "[ksu_driver]";
@@ -53,7 +54,7 @@ static inline int scan_driver_fd() {
         const char *base = strrchr(target, '/');
         base = base ? base + 1 : target;
 
-        if (strstr(base, kName)) {
+        if (strcmp(target, "anon_inode:[ksu_driver]") == 0 || strcmp(base, kName) == 0) {
             found = (int)fd_long;
             break;
         }
@@ -63,26 +64,50 @@ static inline int scan_driver_fd() {
     return found;
 }
 
+static int get_driver_fd() {
+    int cur = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
+    if (cur >= 0) {
+        return cur;
+    }
+    pthread_mutex_lock(&ksu_fd_mutex);
+    cur = fd;
+    if (cur < 0) {
+        cur = scan_driver_fd();
+        __atomic_store_n(&fd, cur, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&ksu_fd_mutex);
+    return cur;
+}
+
 template<typename... Args>
 static int ksuctl(unsigned long op, Args &&... args) {
-
-    if (fd < 0) {
-        fd = scan_driver_fd();
-    }
+    int drv_fd = get_driver_fd();
 
     static_assert(sizeof...(Args) <= 1, "ioctl expects at most one extra argument");
 
-    return ioctl(fd, op, std::forward<Args>(args)...);
+    return ioctl(drv_fd, op, std::forward<Args>(args)...);
 }
 
 static struct ksu_get_info_cmd g_version {};
+static int g_version_ready = 0;
 
 struct ksu_get_info_cmd get_info() {
-    if (!g_version.version) {
-        if (ksuctl(KSU_IOCTL_GET_INFO, &g_version) < 0) {
-            ksuctl(KSU_IOCTL_GET_INFO_LEGACY, &g_version);
-            g_version.uapi_version = 0;
+    if (!__atomic_load_n(&g_version_ready, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&ksu_info_mutex);
+        if (!g_version_ready) {
+            struct ksu_get_info_cmd info {};
+            if (ksuctl(KSU_IOCTL_GET_INFO, &info) < 0) {
+                ksuctl(KSU_IOCTL_GET_INFO_LEGACY, &info);
+                info.uapi_version = 0;
+            }
+            if (info.version) {
+                g_version = info;
+                __atomic_store_n(&g_version_ready, 1, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_unlock(&ksu_info_mutex);
+            return info;
         }
+        pthread_mutex_unlock(&ksu_info_mutex);
     }
     return g_version;
 }
@@ -223,10 +248,14 @@ bool is_kernel_umount_enabled() {
 }
 
 int set_selinux_hide_enabled(bool enabled) {
-    if (!set_feature(KSU_FEATURE_SELINUX_HIDE, enabled ? 1 : 0)) {
-        return -errno;
+    struct ksu_set_feature_cmd cmd = {};
+    cmd.feature_id = KSU_FEATURE_SELINUX_HIDE;
+    cmd.value = enabled ? 1 : 0;
+    int ret = ksuctl(KSU_IOCTL_SET_FEATURE, &cmd);
+    if (ret < 0) {
+        return errno ? -errno : -EIO;
     }
-    return 0;
+    return ret == 0 ? 0 : -EIO;
 }
 
 bool is_selinux_hide_enabled() {

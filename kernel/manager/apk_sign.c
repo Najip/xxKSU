@@ -118,7 +118,7 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, unsigned
 	return strcmp(expected_sha256, hash_str) == 0;
 }
 
-static __always_inline bool check_v2_signature(char *path, unsigned expected_size, const char *expected_sha256)
+static noinline bool check_v2_signature(char *path, unsigned expected_size, const char *expected_sha256)
 {
 	unsigned char buffer[0x10] = { 0 };
 	u32 cd_offset, cd_size;
@@ -270,15 +270,17 @@ clean:
 
 #ifdef CONFIG_KSU_DEBUG
 
-int ksu_debug_manager_appid = -1;
+unsigned int ksu_debug_manager_appid = KSU_INVALID_APPID;
 
 #include "manager/manager_identity.h"
 
 static int set_expected_size(const char *val, const struct kernel_param *kp)
 {
 	int rv = param_set_uint(val, kp);
-	ksu_set_manager_appid(ksu_debug_manager_appid);
-	pr_info("ksu_manager_appid set to %d\n", ksu_debug_manager_appid);
+	if (!rv) {
+		ksu_set_manager_appid(ksu_debug_manager_appid);
+		pr_info("ksu_manager_appid set to %u\n", ksu_debug_manager_appid);
+	}
 	return rv;
 }
 

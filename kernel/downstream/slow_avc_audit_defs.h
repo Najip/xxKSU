@@ -14,8 +14,8 @@
 #ifndef __KSU_H_SLOW_AVC_AUDIT_HOOK
 #define __KSU_H_SLOW_AVC_AUDIT_HOOK
 
-static bool ksu_selinux_hide_enabled;
-static u32 cached_su_sid;
+static bool ksu_selinux_hide_enabled __read_mostly;
+static u32 cached_su_sid __read_mostly;
 static u32 priv_app_sid __read_mostly = 0;
 
 static inline int ksu_selinux_get_sids()
@@ -39,10 +39,10 @@ static __always_inline void ksu_slow_avc_audit_inline(u32 *tsid)
 	//if (unlikely(!priv_app_sid))
 	//	return;
 
-	if (*tsid != cached_su_sid)
+	if (unlikely(!cached_su_sid) || *tsid != cached_su_sid)
 		return;
 
-	pr_info("selinux_hide: slow_avc_audit: replace tsid: %u with priv_app_sid: %u\n", *tsid, priv_app_sid);
+	pr_info_ratelimited("selinux_hide: slow_avc_audit: replace tsid: %u with priv_app_sid: %u\n", *tsid, priv_app_sid);
 	*tsid = priv_app_sid;
 }
 
@@ -113,35 +113,35 @@ static void ksu_init_slow_avc_audit_hook(void)
 	uintptr_t callsite = kallsyms_lookup_retry("avc_has_extended_perms");
 	if (!callsite)
 		goto skip1;
-	ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
+	ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
 	if (ret == -ERANGE) {
 		landing_pad = create_landing_pad_kernel((uintptr_t)&ksu_slow_avc_audit_overloaded);
 		if (!!landing_pad)
-			ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
+			ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
 	}
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_extended_perms ret: %d\n", ret);
 skip1:
 	callsite = kallsyms_lookup_retry("avc_has_perm_flags");
 	if (!callsite)
 		goto skip2;
-	ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
+	ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
 	if (ret == -ERANGE) {
 		if (!landing_pad)
 			landing_pad = create_landing_pad_kernel((uintptr_t)&ksu_slow_avc_audit_overloaded);	
 		if (!!landing_pad)
-			ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
+			ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
 	}
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_perm_flags ret: %d\n", ret);
 skip2:
 	callsite = kallsyms_lookup_retry("avc_has_perm");
 	if (!callsite)
 		goto bail;
-	ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
+	ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, (uintptr_t)&ksu_slow_avc_audit_overloaded);
 	if (ret == -ERANGE) {
 		if (!landing_pad)
 			landing_pad = create_landing_pad_kernel((uintptr_t)&ksu_slow_avc_audit_overloaded);	
 		if (!!landing_pad)
-			ret = arm64_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
+			ret = arm64_b_or_bl_patch(callsite, ksu_get_ksym_size(callsite, 384 * sizeof(uint32_t)), target, landing_pad);
 	}
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_perm ret: %d\n", ret);
 
@@ -156,10 +156,11 @@ bail:;
 #undef SLOW_AVC_AUDIT_TYPE_1
 
 #elif defined(CONFIG_KPROBES)
+__maybe_unused void ksu_slow_avc_audit(u32 *tsid) { return; } // dummy
 static struct kprobe *slow_avc_audit_kp;
 static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
 {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) || defined(KSU_COMPAT_HAS_SELINUX_STATE))
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(KSU_COMPAT_USE_SELINUX_STATE))
 	u32 *tsid = (u32 *)&PT_REGS_PARM3(regs);
 #else
 	u32 *tsid = (u32 *)&PT_REGS_PARM2(regs);

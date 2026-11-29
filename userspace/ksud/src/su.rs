@@ -115,8 +115,19 @@ pub fn root_shell() -> Result<()> {
     // leak into the target shell, including when fd wrapping is disabled.
     ksucalls::claim_inherited_driver_fd().context("claim inherited KernelSU driver fd")?;
 
-    let env_args: Vec<String> = env::args().collect();
-    let program = env_args[0].clone();
+    // Replace -cn with -Z, -mm with -M before parsing so first_non_option handles them consistently
+    let env_args: Vec<String> = env::args()
+        .map(|e| {
+            if e == "-mm" {
+                "-M".to_string()
+            } else if e == "-cn" {
+                "-Z".to_string()
+            } else {
+                e
+            }
+        })
+        .collect();
+    let program = env_args.first().cloned().unwrap_or_else(|| "su".to_string());
     let mut executable: Option<String> = None;
     let mut exec_args: Option<Vec<String>> = None;
     let first_option_c = env_args
@@ -133,9 +144,9 @@ pub fn root_shell() -> Result<()> {
                     || arg[0].starts_with("-s")
                     || arg[0].starts_with("-Z")
                     || arg[0] == "--group"
-                    || arg[0] == "--supp-group="
-                    || arg[0] == "--shell="
-                    || arg[0] == "--context=")
+                    || arg[0] == "--supp-group"
+                    || arg[0] == "--shell"
+                    || arg[0] == "--context")
         })
         .map_or(usize::MAX, |idx| idx + 1);
     let args = match first_non_option.cmp(&first_option_c) {
@@ -198,21 +209,7 @@ pub fn root_shell() -> Result<()> {
     );
     opts.optopt("Z", "context", "Specify the SELinux context", "CONTEXT");
 
-    // Replace -cn with -z, -mm with -M for supporting getopt_long
-    let args = args
-        .into_iter()
-        .map(|e| {
-            if e == "-mm" {
-                "-M".to_string()
-            } else if e == "-cn" {
-                "-z".to_string()
-            } else {
-                e
-            }
-        })
-        .collect::<Vec<String>>();
-
-    let matches = match opts.parse(&args[1..]) {
+    let matches = match opts.parse(args.get(1..).unwrap_or(&[])) {
         Result::Ok(m) => m,
         Err(f) => {
             println!("{f}");
@@ -300,17 +297,18 @@ pub fn root_shell() -> Result<()> {
         let pw = unsafe { libc::getpwuid(uid).as_ref() };
 
         if let Some(pw) = pw {
-            let home = unsafe { CStr::from_ptr(pw.pw_dir) };
-            let pw_name = unsafe { CStr::from_ptr(pw.pw_name) };
-
-            let home = home.to_string_lossy();
-            let pw_name = pw_name.to_string_lossy();
-
-            command
-                .env("HOME", home.as_ref())
-                .env("USER", pw_name.as_ref())
-                .env("LOGNAME", pw_name.as_ref())
-                .env("SHELL", &shell);
+            if !pw.pw_dir.is_null() {
+                let home = unsafe { CStr::from_ptr(pw.pw_dir) };
+                command.env("HOME", home.to_string_lossy().as_ref());
+            }
+            if !pw.pw_name.is_null() {
+                let pw_name = unsafe { CStr::from_ptr(pw.pw_name) };
+                let pw_name = pw_name.to_string_lossy();
+                command
+                    .env("USER", pw_name.as_ref())
+                    .env("LOGNAME", pw_name.as_ref());
+            }
+            command.env("SHELL", &shell);
         }
     }
 

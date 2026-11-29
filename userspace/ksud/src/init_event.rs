@@ -1,5 +1,4 @@
 use crate::module::{ScriptWait, handle_updated_modules, prune_modules};
-use crate::utils::is_safe_mode;
 use crate::{
     assets, defs, ksucalls, metamodule, restorecon,
     utils::{self},
@@ -51,6 +50,8 @@ pub fn on_post_fs_data() -> Result<()> {
 
     crate::hot_install::clean_trash();
 
+    crate::feature::init_forced_features();
+
     // if we are in safe mode, we should disable all modules
     if safe_mode {
         warn!("safe mode, skip post-fs-data scripts and disable all modules!");
@@ -88,12 +89,8 @@ pub fn on_post_fs_data() -> Result<()> {
         warn!("apply root profile sepolicy failed: {e}");
     }
 
-    crate::feature::init_forced_features();
-
     // load feature config
-    if is_safe_mode() {
-        warn!("safe mode, skip load feature config");
-    } else if let Err(e) = crate::feature::init_features() {
+    if let Err(e) = crate::feature::init_features() {
         warn!("init features failed: {e}");
     }
 
@@ -219,7 +216,7 @@ fn catch_bootlog(logname: &str, command: &[&str]) -> Result<()> {
     };
 
     if let Err(e) = result {
-        warn!("Failed to start logcat: {e:#}");
+        warn!("Failed to start {logname}: {e:#}");
     }
 
     Ok(())

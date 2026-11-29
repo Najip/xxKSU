@@ -82,26 +82,28 @@ Java_me_weishu_kernelsu_Natives_isPrBuild(JNIEnv *env, jclass clazz) {
 }
 
 static void fillIntArray(JNIEnv *env, jobject list, int *data, int count) {
+    if (!list || !data || count <= 0) {
+        return;
+    }
     auto cls = env->GetObjectClass(list);
     auto add = env->GetMethodID(cls, "add", "(Ljava/lang/Object;)Z");
     auto integerCls = env->FindClass("java/lang/Integer");
     auto constructor = env->GetMethodID(integerCls, "<init>", "(I)V");
     for (int i = 0; i < count; ++i) {
         auto integer = env->NewObject(integerCls, constructor, data[i]);
-        env->CallBooleanMethod(list, add, integer);
+        if (integer) {
+            env->CallBooleanMethod(list, add, integer);
+            env->DeleteLocalRef(integer);
+        }
     }
-}
-
-static void addIntToList(JNIEnv *env, jobject list, int ele) {
-    auto cls = env->GetObjectClass(list);
-    auto add = env->GetMethodID(cls, "add", "(Ljava/lang/Object;)Z");
-    auto integerCls = env->FindClass("java/lang/Integer");
-    auto constructor = env->GetMethodID(integerCls, "<init>", "(I)V");
-    auto integer = env->NewObject(integerCls, constructor, ele);
-    env->CallBooleanMethod(list, add, integer);
+    env->DeleteLocalRef(integerCls);
+    env->DeleteLocalRef(cls);
 }
 
 static uint64_t capListToBits(JNIEnv *env, jobject list) {
+    if (!list) {
+        return 0;
+    }
     auto cls = env->GetObjectClass(list);
     auto get = env->GetMethodID(cls, "get", "(I)Ljava/lang/Object;");
     auto size = env->GetMethodID(cls, "size", "()I");
@@ -111,56 +113,79 @@ static uint64_t capListToBits(JNIEnv *env, jobject list) {
     uint64_t result = 0;
     for (int i = 0; i < listSize; ++i) {
         auto integer = env->CallObjectMethod(list, get, i);
+        if (!integer) {
+            continue;
+        }
         int data = env->CallIntMethod(integer, intValue);
+        env->DeleteLocalRef(integer);
 
         if (cap_valid(data)) {
             result |= (1ULL << data);
         }
     }
+    env->DeleteLocalRef(integerCls);
+    env->DeleteLocalRef(cls);
 
     return result;
 }
 
 static int getListSize(JNIEnv *env, jobject list) {
+    if (!list) {
+        return 0;
+    }
     auto cls = env->GetObjectClass(list);
     auto size = env->GetMethodID(cls, "size", "()I");
-    return env->CallIntMethod(list, size);
+    int res = env->CallIntMethod(list, size);
+    env->DeleteLocalRef(cls);
+    return res;
 }
 
 static void fillArrayWithList(JNIEnv *env, jobject list, int *data, int count) {
+    if (!list || !data || count <= 0) {
+        return;
+    }
     auto cls = env->GetObjectClass(list);
     auto get = env->GetMethodID(cls, "get", "(I)Ljava/lang/Object;");
     auto integerCls = env->FindClass("java/lang/Integer");
     auto intValue = env->GetMethodID(integerCls, "intValue", "()I");
     for (int i = 0; i < count; ++i) {
         auto integer = env->CallObjectMethod(list, get, i);
-        data[i] = env->CallIntMethod(integer, intValue);
+        data[i] = integer ? env->CallIntMethod(integer, intValue) : 0;
+        if (integer) {
+            env->DeleteLocalRef(integer);
+        }
     }
+    env->DeleteLocalRef(integerCls);
+    env->DeleteLocalRef(cls);
 }
 
 extern "C"
 JNIEXPORT jobject JNICALL
 Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg, jint uid) {
-    if (env->GetStringLength(pkg) > KSU_MAX_PACKAGE_NAME) {
-        return nullptr;
-    }
-
-    p_key_t key = {};
-    auto cpkg = env->GetStringUTFChars(pkg, nullptr);
-    strcpy(key, cpkg);
-    env->ReleaseStringUTFChars(pkg, cpkg);
-
     app_profile profile = {};
     profile.version = KSU_APP_PROFILE_VER;
-
-    strcpy(profile.key, key);
     profile.curr_uid = uid;
 
-    bool useDefaultProfile = get_app_profile(&profile) != 0;
+    p_key_t key = {};
+    bool useDefaultProfile = true;
+    if (pkg && env->GetStringUTFLength(pkg) < KSU_MAX_PACKAGE_NAME) {
+        auto cpkg = env->GetStringUTFChars(pkg, nullptr);
+        if (cpkg) {
+            strlcpy(key, cpkg, sizeof(key));
+            env->ReleaseStringUTFChars(pkg, cpkg);
+            strlcpy(profile.key, key, sizeof(profile.key));
+            useDefaultProfile = get_app_profile(&profile) != 0;
+        }
+    }
 
     auto cls = env->FindClass("me/weishu/kernelsu/Natives$Profile");
+    if (!cls) return nullptr;
     auto constructor = env->GetMethodID(cls, "<init>", "()V");
-    auto obj = env->NewObject(cls, constructor);
+    auto obj = constructor ? env->NewObject(cls, constructor) : nullptr;
+    if (!obj || env->ExceptionCheck()) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
     auto keyField = env->GetFieldID(cls, "name", "Ljava/lang/String;");
     auto currentUidField = env->GetFieldID(cls, "currentUid", "I");
     auto allowSuField = env->GetFieldID(cls, "allowSu", "Z");
@@ -179,7 +204,12 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
     auto nonRootUseDefaultField = env->GetFieldID(cls, "nonRootUseDefault", "Z");
     auto umountModulesField = env->GetFieldID(cls, "umountModules", "Z");
 
-    env->SetObjectField(obj, keyField, env->NewStringUTF(profile.key));
+    profile.key[sizeof(profile.key) - 1] = '\0';
+    auto keyStr = env->NewStringUTF(profile.key);
+    if (keyStr) {
+        env->SetObjectField(obj, keyField, keyStr);
+        env->DeleteLocalRef(keyStr);
+    }
     env->SetIntField(obj, currentUidField, profile.curr_uid);
 
     if (useDefaultProfile) {
@@ -191,6 +221,7 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
         // non root use default = true
         env->SetBooleanField(obj, allowSuField, false);
         env->SetBooleanField(obj, nonRootUseDefaultField, true);
+        env->DeleteLocalRef(cls);
 
         return obj;
     }
@@ -198,32 +229,46 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
     auto allowSu = profile.allow_su;
 
     if (allowSu) {
+        profile.rp_config.template_name[sizeof(profile.rp_config.template_name) - 1] = '\0';
+        profile.rp_config.profile.selinux_domain[sizeof(profile.rp_config.profile.selinux_domain) - 1] = '\0';
+
         env->SetBooleanField(obj, rootUseDefaultField, (jboolean) profile.rp_config.use_default);
         if (strlen(profile.rp_config.template_name) > 0) {
-            env->SetObjectField(obj, rootTemplateField,
-                    env->NewStringUTF(profile.rp_config.template_name));
+            auto tmplStr = env->NewStringUTF(profile.rp_config.template_name);
+            env->SetObjectField(obj, rootTemplateField, tmplStr);
+            env->DeleteLocalRef(tmplStr);
         }
 
         env->SetIntField(obj, uidField, profile.rp_config.profile.uid);
         env->SetIntField(obj, gidField, profile.rp_config.profile.gid);
 
         jobject groupList = env->GetObjectField(obj, groupsField);
-        int groupCount = profile.rp_config.profile.groups_count;
-        if (groupCount > KSU_MAX_GROUPS) {
-            LOGD("kernel group count too large: %d???", groupCount);
-            groupCount = KSU_MAX_GROUPS;
+        uint32_t rawGroupCount = profile.rp_config.profile.groups_count;
+        if (rawGroupCount > KSU_MAX_GROUPS) {
+            LOGD("kernel group count too large: %u???", rawGroupCount);
+            rawGroupCount = KSU_MAX_GROUPS;
         }
-        fillIntArray(env, groupList, profile.rp_config.profile.groups, groupCount);
+        fillIntArray(env, groupList, profile.rp_config.profile.groups, (int) rawGroupCount);
+        if (groupList) {
+            env->DeleteLocalRef(groupList);
+        }
 
         jobject capList = env->GetObjectField(obj, capabilitiesField);
+        int caps[CAP_LAST_CAP + 1];
+        int capCount = 0;
         for (int i = 0; i <= CAP_LAST_CAP; i++) {
             if (profile.rp_config.profile.capabilities.effective & (1ULL << i)) {
-                addIntToList(env, capList, i);
+                caps[capCount++] = i;
             }
         }
+        fillIntArray(env, capList, caps, capCount);
+        if (capList) {
+            env->DeleteLocalRef(capList);
+        }
 
-        env->SetObjectField(obj, domainField,
-                env->NewStringUTF(profile.rp_config.profile.selinux_domain));
+        auto domainStr = env->NewStringUTF(profile.rp_config.profile.selinux_domain);
+        env->SetObjectField(obj, domainField, domainStr);
+        env->DeleteLocalRef(domainStr);
         env->SetIntField(obj, namespacesField, profile.rp_config.profile.namespaces);
         env->SetBooleanField(obj, allowSuField, profile.allow_su);
         env->SetLongField(obj, flagsField, (jlong) profile.rp_config.profile.flags);
@@ -233,12 +278,16 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
         env->SetBooleanField(obj, umountModulesField, profile.nrp_config.profile.umount_modules);
     }
 
+    env->DeleteLocalRef(cls);
     return obj;
 }
 
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobject profile) {
+    if (!profile) {
+        return false;
+    }
     auto cls = env->FindClass("me/weishu/kernelsu/Natives$Profile");
 
     auto keyField = env->GetFieldID(cls, "name", "Ljava/lang/String;");
@@ -263,13 +312,16 @@ Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobjec
     if (!key) {
         return false;
     }
-    if (env->GetStringLength((jstring) key) > KSU_MAX_PACKAGE_NAME) {
+    if (env->GetStringUTFLength((jstring) key) >= KSU_MAX_PACKAGE_NAME) {
         return false;
     }
 
     auto cpkg = env->GetStringUTFChars((jstring) key, nullptr);
+    if (!cpkg) {
+        return false;
+    }
     p_key_t p_key = {};
-    strcpy(p_key, cpkg);
+    strlcpy(p_key, cpkg, sizeof(p_key));
     env->ReleaseStringUTFChars((jstring) key, cpkg);
 
     auto currentUid = env->GetIntField(profile, currentUidField);
@@ -285,7 +337,7 @@ Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobjec
     app_profile p = {};
     p.version = KSU_APP_PROFILE_VER;
 
-    strcpy(p.key, p_key);
+    strlcpy(p.key, p_key, sizeof(p.key));
     p.allow_su = allowSu;
     p.curr_uid = currentUid;
 
@@ -293,8 +345,14 @@ Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobjec
         p.rp_config.use_default = env->GetBooleanField(profile, rootUseDefaultField);
         auto templateName = env->GetObjectField(profile, rootTemplateField);
         if (templateName) {
+            if (env->GetStringUTFLength((jstring) templateName) >= (jsize) sizeof(p.rp_config.template_name)) {
+                return false;
+            }
             auto ctemplateName = env->GetStringUTFChars((jstring) templateName, nullptr);
-            strcpy(p.rp_config.template_name, ctemplateName);
+            if (!ctemplateName) {
+                return false;
+            }
+            strlcpy(p.rp_config.template_name, ctemplateName, sizeof(p.rp_config.template_name));
             env->ReleaseStringUTFChars((jstring) templateName, ctemplateName);
         }
 
@@ -302,7 +360,7 @@ Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobjec
         p.rp_config.profile.gid = gid;
 
         int groups_count = getListSize(env, groups);
-        if (groups_count > KSU_MAX_GROUPS) {
+        if (groups_count < 0 || groups_count > KSU_MAX_GROUPS) {
             LOGD("groups count too large: %d", groups_count);
             return false;
         }
@@ -311,8 +369,14 @@ Java_me_weishu_kernelsu_Natives_setAppProfile(JNIEnv *env, jobject clazz, jobjec
 
         p.rp_config.profile.capabilities.effective = capListToBits(env, capabilities);
 
+        if (!domain || env->GetStringUTFLength((jstring) domain) >= (jsize) sizeof(p.rp_config.profile.selinux_domain)) {
+            return false;
+        }
         auto cdomain = env->GetStringUTFChars((jstring) domain, nullptr);
-        strcpy(p.rp_config.profile.selinux_domain, cdomain);
+        if (!cdomain) {
+            return false;
+        }
+        strlcpy(p.rp_config.profile.selinux_domain, cdomain, sizeof(p.rp_config.profile.selinux_domain));
         env->ReleaseStringUTFChars((jstring) domain, cdomain);
 
         p.rp_config.profile.namespaces = env->GetIntField(profile, namespacesField);
@@ -414,10 +478,20 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_me_weishu_kernelsu_magica_AppZygotePreload_forkDontCareAndExecKsud(JNIEnv *env, jclass clazz,
                                                                         jstring ksud_path, jstring pkg_name) {
+    if (!ksud_path || !pkg_name) {
+        LOGE("magica bootstrap missing path or package name");
+        return;
+    }
     auto path = env->GetStringUTFChars(ksud_path, nullptr);
     auto pkg = env->GetStringUTFChars(pkg_name, nullptr);
-    LOGD("executing magica %s (pkg %s)", path, pkg);
-    fork_dont_care_and_exec_ksud(path, pkg);
-    env->ReleaseStringUTFChars(ksud_path, path);
-    env->ReleaseStringUTFChars(pkg_name, pkg);
+    if (path && pkg) {
+        LOGD("executing magica %s (pkg %s)", path, pkg);
+        fork_dont_care_and_exec_ksud(path, pkg);
+    }
+    if (path) {
+        env->ReleaseStringUTFChars(ksud_path, path);
+    }
+    if (pkg) {
+        env->ReleaseStringUTFChars(pkg_name, pkg);
+    }
 }

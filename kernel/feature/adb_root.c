@@ -2,16 +2,28 @@
 
 static bool ksu_adb_root __read_mostly = false;
 
+static inline bool is_adbd_path(const char *path)
+{
+	return !strcmp(path, "/apex/com.android.adbd/bin/adbd") ||
+	       !strcmp(path, "/system/bin/adbd") ||
+	       !strcmp(path, "/sbin/adbd");
+}
+
 static inline long is_exec_adbd(const char __user **filename_user)
 {
 	// should be bigger than `/apex/com.android.adbd/bin/adbd`
 	char buf[40] = { 0 };
-	size_t copysize = sizeof("/apex/com.android.adbd/bin/adbd");
 
-	if (!!copy_from_user(buf, *filename_user, copysize))
+	if (!filename_user || !*filename_user)
 		return 0;
 
-	if (!!endswith(buf, "/adbd"))
+	if (strncpy_from_user_nofault(buf, *filename_user, sizeof(buf)) < 0) {
+		if (strncpy_from_user(buf, *filename_user, sizeof(buf) - 1) < 0)
+			return 0;
+	}
+	buf[sizeof(buf) - 1] = '\0';
+
+	if (!is_adbd_path(buf))
 		return 0;
 
 	pr_info("%s: adbd: %s \n", __func__, buf);
@@ -22,8 +34,11 @@ static inline long is_exec_adbd(const char __user **filename_user)
 static long is_libadbroot_ok()
 {
 	static const char kLibAdbRoot[] = "/data/adb/ksu/lib/libadbroot.so";
+	const struct cred *old_cred = ksu_cred ? override_creds(ksu_cred) : NULL;
 	struct path path;
 	long ret = kern_path(kLibAdbRoot, 0, &path);
+	if (old_cred)
+		revert_creds(old_cred);
 	if (ret < 0) {
 		if (ret == -ENOENT) {
 			pr_err("libadbroot.so not exists, skip adb root. Please run `ksud install`\n");
@@ -90,7 +105,7 @@ envp_count_loop:
 	goto envp_count_loop;
 
 envp_count_done:
-	pr_info("%s: envp_count: %u \n", __func__, env_count);
+	pr_info("%s: envp_count: %zu \n", __func__, env_count);
 
 	// null env, we dont care
 	if (!env_count)
@@ -116,11 +131,15 @@ envp_count_done:
 	void __user *kLdLibraryPath_p = (void __user *)(mmap_page + 64);
 	void __user *envp_array_p = (void __user *)(mmap_page + 128);
 
-	if (!!copy_to_user(kLdPreload_p, kLdPreload, sizeof(kLdPreload)))
+	if (!!copy_to_user(kLdPreload_p, kLdPreload, sizeof(kLdPreload))) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
+	}
 
-	if (!!copy_to_user(kLdLibraryPath_p, kLdLibraryPath, sizeof(kLdLibraryPath)))
+	if (!!copy_to_user(kLdLibraryPath_p, kLdLibraryPath, sizeof(kLdLibraryPath))) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
+	}
 
 	// prepare uintptr_t array for new char **envp
 	// 2 entries plus a NULL
@@ -128,16 +147,22 @@ envp_count_done:
 	size_t array_bytes = total_ptrs * kPtrSize;
 
 	// well, it will overflow.
-	if (128 + array_bytes > PAGE_SIZE)
+	if (128 + array_bytes > PAGE_SIZE) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -E2BIG;
+	}
 
 	void *buf __offstack_flags(array_bytes, GFP_KERNEL | __GFP_ZERO);
-	if (!buf)
+	if (!buf) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -ENOMEM;
+	}
 
 	// copy original envp array addresses
-	if (copy_from_user(buf, envp, env_count * kPtrSize))
+	if (copy_from_user(buf, envp, env_count * kPtrSize)) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
+	}
 
 	// 32-on-64 assumes LE.
 	if (kPtrSize == sizeof(uint32_t)) {
@@ -154,8 +179,10 @@ envp_count_done:
 	}
 
 	// blast new envp array to userspace
-	if (!!copy_to_user(envp_array_p, buf, array_bytes))
+	if (!!copy_to_user(envp_array_p, buf, array_bytes)) {
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
+	}
 
 	*(void ***)envp_arg = (void **)envp_array_p;
 	pr_info("%s: new envp array blasted to userspace\n", __func__);
@@ -167,9 +194,8 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 	if (likely(ksu_is_seccomp_enabled()))
 		return;
 
-	uid_t uid = current_euid().val;
-	if (uid != 0 && uid != 2000)
-        	return;
+	if (current_euid().val != 0 || !is_init(current_cred()))
+		return;
 
 	if (!envp_in)
 		return;
@@ -178,14 +204,14 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 		if (!*(void **)filename_kernel) // filename is char **
 			return;
 
-		if (!!endswith(*(char **)filename_kernel, "/adbd"))
+		if (!is_adbd_path(*(char **)filename_kernel))
 			return;
 	} else {
 		if (!is_exec_adbd(filename_user))
 			return;
 	}
 
-	if (!is_libadbroot_ok())
+	if (is_libadbroot_ok() <= 0)
 		return;
 
 	if (setup_ld_preload(envp_in))
@@ -193,7 +219,6 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 
 	pr_info("escape to root for adb\n");
 	escape_to_root_for_adb_root();
-	escape_with_root_profile(); // why is this needed?
 	return;
 }
 
@@ -222,6 +247,12 @@ static int kernel_adb_root_feature_get(u64 *value)
 	return 0;
 }
 
+#ifdef CONFIG_KSU_TAMPER_SYSCALL_TABLE
+static void syscall_table_execve_sync(void);
+#else
+#define syscall_table_execve_sync() do { } while (0)
+#endif
+
 static int kernel_adb_root_feature_set(u64 value)
 {
 	bool enable = value != 0;
@@ -238,6 +269,7 @@ static int kernel_adb_root_feature_set(u64 value)
 		ksu_adb_root = false;
 		ksu_adb_root_branch_disable();
 	}
+	syscall_table_execve_sync();
 	pr_info("adb_root: set to %d\n", enable);
 	return 0;
 }

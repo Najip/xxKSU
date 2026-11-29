@@ -115,6 +115,10 @@ increment:
 	curr = curr + 4;
 	goto start_scan;
 bail:;
+	if (cnt > highest) {
+		highest = cnt;
+		best_addr_end = addr_end;
+	}
 	char cbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol(cbuf, best_addr_end);
 	pr_info("%s: highest: %u end_addr: 0x%lx owned by: %s\n", __func__, highest, best_addr_end, cbuf);
@@ -178,6 +182,7 @@ nodiscard static noinline uintptr_t create_landing_pad_kernel(uintptr_t target)
 	return trampoline_start;
 }
 
+#ifdef CONFIG_KSU_HACK_ARM64_BRANCH_LINK
 #define NOP_COUNT 64
 #define __tt_stringify2(x) #x
 #define __tt_stringify(x) __tt_stringify2(x)
@@ -248,6 +253,7 @@ nodiscard static noinline uintptr_t create_landing_pad_local(uintptr_t target)
 
 	return trampoline_start;
 }
+#endif // CONFIG_KSU_HACK_ARM64_BRANCH_LINK
 
 #ifdef __H_ARM64_BRANCH_PATCH
 nodiscard static int arm64_branch_patch_trampolined(uintptr_t callsite, ptrdiff_t size, uintptr_t symbol_addr, uintptr_t target, bool is_kernel)
@@ -260,8 +266,10 @@ nodiscard static int arm64_branch_patch_trampolined(uintptr_t callsite, ptrdiff_
 
 	if (is_kernel)
 		trampoline = create_landing_pad_kernel(target);
+#ifdef CONFIG_KSU_HACK_ARM64_BRANCH_LINK
 	else
 		trampoline = create_landing_pad_local(target);
+#endif
 
 	if (!trampoline)
 		return ret;

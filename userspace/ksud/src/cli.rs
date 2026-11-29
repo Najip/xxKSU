@@ -591,10 +591,11 @@ pub fn run() -> Result<()> {
                             let value_str = match value {
                                 Some(v) if !stdin => v,
                                 _ => {
-                                    // Read from stdin
+                                    // Read from stdin (bounded to MAX_CONFIG_VALUE_LEN + 1 so validation rejects oversize cleanly)
                                     use std::io::Read;
                                     let mut buffer = String::new();
                                     std::io::stdin()
+                                        .take((module_config::MAX_CONFIG_VALUE_LEN + 1) as u64)
                                         .read_to_string(&mut buffer)
                                         .context("Failed to read from stdin")?;
                                     buffer

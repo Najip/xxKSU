@@ -19,6 +19,7 @@ internal fun sanitizeWebUIDownloadFileName(requestedFileName: String?): String {
     val candidate = trimmed
         .substringAfterLast('/')
         .substringAfterLast('\\')
+        .replace(Regex("[\"\\r\\n]"), "_")
         .trim()
 
     if (candidate.isEmpty() || candidate == "." || candidate == "..") {

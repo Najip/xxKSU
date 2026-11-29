@@ -26,7 +26,7 @@ pub fn is_metamodule(props: &HashMap<String, String>) -> bool {
 /// Get metamodule path if it exists
 /// The metamodule is stored in /data/adb/modules/{id} with a symlink at /data/adb/metamodule
 pub fn get_metamodule_path() -> Option<PathBuf> {
-    let path = Path::new(defs::METAMODULE_DIR);
+    let path = Path::new(defs::METAMODULE_DIR.trim_end_matches('/'));
 
     // Check if symlink exists and resolve it
     if path.is_symlink()
@@ -232,9 +232,13 @@ pub fn exec_metauninstall_script(module_id: &str) -> Result<()> {
 
     info!("Executing metamodule metauninstall.sh for module: {module_id}");
 
+    let metauninstall_dir = metauninstall_path
+        .parent()
+        .context("Invalid metauninstall.sh path")?;
     let result = Command::new(assets::BUSYBOX_PATH)
-        .args(["sh", metauninstall_path.to_str().unwrap()])
-        .current_dir(metauninstall_path.parent().unwrap())
+        .arg("sh")
+        .arg(&metauninstall_path)
+        .current_dir(metauninstall_dir)
         .envs(crate::module::get_common_script_envs(
             get_metamodule_id().as_deref(),
         ))
@@ -259,7 +263,8 @@ pub fn exec_mount_script(module_dir: &str) -> Result<()> {
     info!("Executing mount script for metamodule");
 
     let result = Command::new(assets::BUSYBOX_PATH)
-        .args(["sh", mount_script.to_str().unwrap()])
+        .arg("sh")
+        .arg(&mount_script)
         .envs(crate::module::get_common_script_envs(
             get_metamodule_id().as_deref(),
         ))

@@ -18,9 +18,10 @@ class DataSourceChannel private constructor(
     private val fileChannel: FileChannel?,
     private val startOffset: Long,
     private val totalSize: Long,
+    private val ownsFileChannel: Boolean = true,
 ) : SeekableByteChannel {
 
-    constructor(client: OkHttpClient, url: String) : this(client, url, null, 0, fetchTotalSize(client, url))
+    constructor(client: OkHttpClient, url: String) : this(client, url, null, 0, fetchTotalSize(client, url), true)
 
     private var pos = 0L
     private var open = true
@@ -43,7 +44,9 @@ class DataSourceChannel private constructor(
     override fun close() {
         open = false
         cache = null
-        fileChannel?.close()
+        if (ownsFileChannel) {
+            fileChannel?.close()
+        }
     }
 
     override fun read(dst: ByteBuffer): Int {
@@ -85,11 +88,10 @@ class DataSourceChannel private constructor(
     }
 
     fun slice(offset: Long, sliceSize: Long): DataSourceChannel {
-        if (offset == 0L && sliceSize == totalSize) return this
         if (offset < 0 || sliceSize <= 0 || offset + sliceSize > totalSize) {
             throw IllegalArgumentException("Invalid slice parameters")
         }
-        return DataSourceChannel(client, url, fileChannel, startOffset + offset, sliceSize)
+        return DataSourceChannel(client, url, fileChannel, startOffset + offset, sliceSize, ownsFileChannel = false)
     }
 
     /** Reads up to [length] bytes at [position] into a fresh array. */
